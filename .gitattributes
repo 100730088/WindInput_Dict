@@ -1,0 +1,10 @@
+# 源码与文档按 LF 存
+* text=auto eol=lf
+
+# 码表是 CRLF 的原始数据，按字节原样保存，别做换行转换
+data/* -text
+
+# 二进制
+*.exe binary
+*.ttf binary
+*.png binary

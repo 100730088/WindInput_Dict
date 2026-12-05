@@ -1,0 +1,28 @@
+[package]
+name = "windinput-dict"
+version = "0.1.0"
+edition = "2021"
+description = "五笔编码 / 汉字 / 拆字 反查工具（WindInput 码表 + windui）"
+
+[[bin]]
+name = "WindInput_Dict"
+path = "src/main.rs"
+
+[dependencies]
+# 只留 d2d（Windows 的 Direct2D 渲染/文字后端）。
+# 默认 features 是 ["svg", "d2d", "wayland"]：
+#   - svg 会拖进 resvg + tiny-skia 的 SVG 解析，本程序不加载任何 .svg，纯浪费（实测 -560KB）；
+#   - wayland 是 Linux 专用，Windows 上无用。
+windui = { version = "0.39.1", default-features = false, features = ["d2d"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
+
+# 体积相关，逐项对应实测（基线 2.74MB → 现在 1.46MB）：
+#   lto + codegen-units=1 + strip     已有，-?（原工程就有）
+#   panic = "abort"                    去掉栈展开表，-190KB
+#   opt-level = "z"                    以体积优先优化，-540KB（渲染/搜索无明显影响）
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

@@ -1,0 +1,12 @@
+# 编译产物（只提交根目录那个成品 exe）
+/target/
+
+# 编辑器 / Python
+__pycache__/
+*.pyc
+.vscode/
+.idea/
+*.pdb
+
+# 开发期的临时记录，不进仓库
+/docs/removed-screenshots.txt

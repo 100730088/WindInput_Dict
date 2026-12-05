@@ -1,0 +1,34 @@
+# WindInput_Dict 配置（程序目录）。带反斜杠的路径用单引号原样保存，改完重启生效。
+# 路径可写绝对路径，也可写相对程序目录的路径（开头 \ 可省），如 \data\pinyin_map.txt。
+# 每套码表占一个 [表]，表名随意；想多一列就复制一段改个表名，填好五个键。
+# view_rows 主窗结果区显示几行（1~10，默认 3），窗口高度按它算。
+view_rows = 3
+pinyin_path = '\data\pinyin_map.txt'
+dark_mode = true
+
+# 五笔86：column_name 表头列名，column_width 列宽（像素），
+# spelling_path 拆字码表，font_path / font_family 字根字体。
+[wubi86]
+column_name = '五笔86'
+column_width = 100
+spelling_path = '\data\wubi86_spelling.txt'
+font_path = '\data\文楷字根.ttf'
+font_family = '文楷字根'
+
+# 五笔98：column_name 表头列名，column_width 列宽（像素），
+# spelling_path 拆字码表，font_path / font_family 字根字体。
+[wubi98]
+column_name = '五笔98'
+column_width = 100
+spelling_path = '\data\98wb_spelling.txt'
+font_path = '\data\文楷字根.ttf'
+font_family = '文楷字根'
+
+# 五笔新世纪：column_name 表头列名，column_width 列宽（像素），
+# spelling_path 拆字码表，font_path / font_family 字根字体。
+[wubi06]
+column_name = '五笔新世纪'
+column_width = 100
+spelling_path = '\data\06wb_spelling.txt'
+font_path = '\data\文楷字根.ttf'
+font_family = '文楷字根'
