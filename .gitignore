@@ -10,3 +10,6 @@ __pycache__/
 
 # 开发期的临时记录，不进仓库
 /docs/removed-screenshots.txt
+
+# 发布用的打包产物
+/dist/
