@@ -734,6 +734,12 @@ font_family = '字根06'
         assert_eq!(resolve_path("data/pinyin_map.txt"),
                    base.join("data").join("pinyin_map.txt"));
         assert_eq!(resolve_path("  data\\py.txt  "), base.join("data").join("py.txt"));
+        // 上层目录写法（..\..\）：join 原样保留 ..，交给系统按 exe 目录逐级解析。
+        // 用于 exe 深埋在子目录（如 Tools\清风小字典\）而数据在上级的部署方式。
+        assert_eq!(resolve_path(r"..\..\..\data\pinyin_map.txt"),
+                   base.join(r"..\..\..\data\pinyin_map.txt"));
+        assert_eq!(resolve_path(r"..\..\schemas\ime_wubi86\Default\86.txt"),
+                   base.join(r"..\..\schemas\ime_wubi86\Default\86.txt"));
         // 空串 = 没配。
         assert_eq!(resolve_path("   "), PathBuf::new());
     }
