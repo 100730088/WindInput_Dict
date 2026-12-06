@@ -191,6 +191,25 @@ fn main() {
                     // 菜单每弹一次都重新拿一份信号句柄（settings 含 Vec，不是 Copy）。
                     let settings = settings.clone();
                     let items = vec![
+                        MenuItem::run(theme_caption.get(), {
+                            let th = theme_handle.clone();
+                            let cfg_state = settings_state.clone();
+                            move |_| {
+                                let next_dark = !dark.get();
+                                dark.set(next_dark);
+                                theme_caption.set(String::from(if next_dark { "浅色" } else { "深色" }));
+                                th.update(|t| {
+                                    t.palette = if next_dark {
+                                        Palette::dark()
+                                    } else {
+                                        Palette::default()
+                                    }
+                                });
+                                let mut st = cfg_state.write().unwrap();
+                                st.config.dark_mode = next_dark;
+                                let _ = st.config.save();
+                            }
+                        }, false),
                         MenuItem::run("设置", {
                             let st_state = settings_state.clone();
                             move |ctx| {
@@ -214,25 +233,6 @@ fn main() {
                         }, false),
                         MenuItem::run("帮助", move |ctx| {
                             ctx.open_window(help_window());
-                        }, false),
-                        MenuItem::run(theme_caption.get(), {
-                            let th = theme_handle.clone();
-                            let cfg_state = settings_state.clone();
-                            move |_| {
-                                let next_dark = !dark.get();
-                                dark.set(next_dark);
-                                theme_caption.set(String::from(if next_dark { "浅色" } else { "深色" }));
-                                th.update(|t| {
-                                    t.palette = if next_dark {
-                                        Palette::dark()
-                                    } else {
-                                        Palette::default()
-                                    }
-                                });
-                                let mut st = cfg_state.write().unwrap();
-                                st.config.dark_mode = next_dark;
-                                let _ = st.config.save();
-                            }
                         }, false),
                     ];
                     let mut req = MenuRequest::below(ctx.bounds(), items);
@@ -907,58 +907,62 @@ fn help_window() -> WindowRequest {
             )
     };
 
+    // 每节 = 标题 + 若干条，节内间距小；节与节之间用大一点的间距分组。
+    let section = |title: &str, rows: Vec<Element>| {
+        let mut c = Element::col().width_match().spacing(4).child(section_title(title));
+        for r in rows {
+            c = c.child(r);
+        }
+        c
+    };
+
     let body = Element::col()
         .width_match()
-        .padding(4)
-        .spacing(8)
-        .child(section_title("基本用法"))
-        .child(tip(
+        .spacing(12)
+        .child(section("基本用法", vec![tip(
             "输入框启动即聚焦，打字即时查询；不输入时显示常用字。四种查法：\n\
              · 五笔编码：rqyy 精确匹配，rq 按前缀列出\n\
              · 汉字：直接输入，多字逐行展开\n\
              · 拼音：gong / gōng / lv / lǜ 都认，多音字列出全部读音\n\
              · Unicode：U+7684",
-        ))
-        .child(section_title("操作"))
-        .child(tip(
+        )]))
+        .child(section("操作", vec![tip(
             "↑ / ↓：上下滚一行　　PgUp / PgDn：翻一屏（一屏 = view_rows 行）\n\
              鼠标滚轮：一格滚一屏，停手后自动吸附到整行\n\
              左键点列表行：把焦点还给输入框\n\
              右键点列表行 → 复制：复制该行的汉字、拼音与各方案编码、字根\n\
-             ☰ 菜单：设置、切换深色 / 浅色",
-        ))
-        .child(section_title("配置"))
-        .child(tip(
+             ☰ 菜单：切换深色 / 浅色、设置、帮助",
+        )]))
+        .child(section("配置", vec![tip(
             "config.toml 在 exe 同目录，改完重启生效；设置窗口保存后立即重载（列名/列宽/字体变更重启窗口后生效）。\n\
              想再加一套码表：复制一段 [wubiXX]，填好 column_name / column_width / spelling_path / font_path / font_family 五个键，窗口宽度按列宽自动重算。\n\
              路径可写绝对路径，也可写相对程序目录：\\data\\pinyin_map.txt。",
-        ))
-        .child(section_title("在清风输入法里当「小词典」用（命令直通车）"))
-        .child(tip(
-            "把这段加到清风输入法的命令直通车里，即可把上次上屏的字作为参数传进来，直接查出它的三套五笔编码与字根：",
-        ))
-        .child(quote(
-            r#"$CC("📕 小词典", proc.run("${USER_DATA}\Tools\清风小字典\WindInput_Dict.exe",last()))"#,
-        ))
-        .child(tip(
-            r#"$CC("菜单文字", 命令)：加一条直通车命令，菜单里显示为「📕 小词典」
+        )]))
+        .child(section("在清风输入法里当「小词典」用（命令直通车）", vec![
+            tip("把这段加到清风输入法的命令直通车里，即可把上次上屏的字作为参数传进来，直接查出它的三套五笔编码与字根："),
+            quote(
+                r#"$CC("📕 小词典", proc.run("${USER_DATA}\Tools\清风小字典\WindInput_Dict.exe",last()))"#,
+            ),
+            tip(
+                r#"$CC("菜单文字", 命令)：加一条直通车命令，菜单里显示为「📕 小词典」
 last()：上次上屏的内容，会作为第一个位置参数传给 exe，程序启动即按它查询
 ${USER_DATA}：清风输入法的用户数据目录，按你实际放置的路径改（也可换成绝对路径）"#,
-        ))
-        .child(tip(
-            "因为传进来的是位置参数，程序不会把 --xxx 开关当成查询；上屏多个字时按「多字逐行展开」处理。exe 所在目录记得一并放好 config.toml 和 data\\（配置文件按 exe 目录定位）。",
-        ));
+            ),
+            tip(
+                "因为传进来的是位置参数，程序不会把 --xxx 开关当成查询；上屏多个字时按「多字逐行展开」处理。exe 所在目录记得一并放好 config.toml 和 data\\（配置文件按 exe 目录定位）。",
+            ),
+        ]));
 
     let body = Element::scroll().weight(1.0).child(body);
 
-    Window::new("帮助 · 使用说明", 640, 720)
+    Window::new("帮助 · 使用说明", 640, 566)
         .single("help")
         .resizable(false)
         .content(move || {
             Element::col()
                 .fill()
                 .bg_role(Role::Bg)
-                .padding(14)
+                .padding(12)
                 .child(body)
         })
 }
