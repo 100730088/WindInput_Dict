@@ -918,6 +918,8 @@ fn help_window() -> WindowRequest {
 
     let body = Element::col()
         .width_match()
+        // 标题栏改成自绘后，外层不再有 padding，把左右留白挪到这里。
+        .padding_xy(12, 8)
         .spacing(12)
         .child(section("基本用法", vec![tip(
             "输入框启动即聚焦，打字即时查询；不输入时显示常用字。四种查法：\n\
@@ -955,14 +957,33 @@ ${USER_DATA}：清风输入法的用户数据目录，按你实际放置的路�
 
     let body = Element::scroll().weight(1.0).child(body);
 
-    Window::new("帮助 · 使用说明", 640, 566)
+    // 自绘标题栏：深底、左侧「使用说明」，只有关闭钮（无最小化/最大化），整条可拖动。
+    let title_bar = Element::row()
+        .width_match()
+        .height(36)
+        .cross(Align::Stretch)
+        .bg(Color::hex(0x22262F))
+        .window_drag()
+        .child(
+            Element::label("使用说明")
+                .font_size(13.0)
+                .font_weight(600)
+                .fg(Color::WHITE)
+                .margin_xy(12, 0),
+        )
+        .child(Element::flex_spacer())
+        .child(Element::window_button(WindowButtonKind::Close).fg(Color::WHITE))
+        .child(Element::leaf().width(6).height_match());
+
+    Window::new("帮助 · 使用说明", 640, 602)
         .single("help")
         .resizable(false)
+        .frameless(true)
         .content(move || {
             Element::col()
                 .fill()
                 .bg_role(Role::Bg)
-                .padding(12)
+                .child(title_bar)
                 .child(body)
         })
 }
