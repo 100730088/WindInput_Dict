@@ -11,6 +11,13 @@ pub const VIEW_ROWS_DEFAULT: i32 = 3;
 pub const VIEW_ROWS_MIN: i32 = 1;
 pub const VIEW_ROWS_MAX: i32 = 10;
 
+/// 汉字列宽：默认 56，范围与界面上的步进框一致（30~400）。
+/// 拼音列宽同范围（默认 80），所以下限/上限共用一组常量。
+pub const HANZI_WIDTH_DEFAULT: i32 = 56;
+pub const PINYIN_WIDTH_DEFAULT: i32 = 80;
+pub const FRONT_WIDTH_MIN: i32 = 30;
+pub const FRONT_WIDTH_MAX: i32 = 400;
+
 fn def_pinyin() -> String {
     r"X:\Program\WindInput\data\pinyin_map.txt".into()
 }
@@ -76,6 +83,8 @@ pub struct SchemaConfig {
     pub font_path: String,
     /// 字体家族名；留空则由程序从字体文件里读。
     pub font_family: String,
+    /// 这一列是否显示（路径设置里的「显示」勾选框）；不显示就不画，宽度也省掉。
+    pub show: bool,
 }
 
 impl SchemaConfig {
@@ -104,6 +113,7 @@ impl SchemaConfig {
                         .to_string_lossy()
                         .into_owned(),
                     font_family: String::new(),
+                    show: true,
                 }
             }
             None => Self {
@@ -113,6 +123,7 @@ impl SchemaConfig {
                 spelling_path: String::new(),
                 font_path: String::new(),
                 font_family: String::new(),
+                show: true,
             },
         }
     }
@@ -122,17 +133,32 @@ impl SchemaConfig {
 pub struct Config {
     /// 主窗结果区显示几行（窗口高度按它算），默认 3。
     pub view_rows: i32,
+    /// 行数区间：结果多时到 max、少时收到 min；没写就都跟着 `view_rows`。
+    pub view_rows_min: Option<i32>,
+    pub view_rows_max: Option<i32>,
     pub pinyin_path: String,
     /// 几套码表，顺序 = config.toml 里段落的先后顺序（默认三套，可加）。
     pub schemas: Vec<SchemaConfig>,
     /// 界面明暗：true = 深色。
     pub dark_mode: bool,
+    /// 界面字体（`fonts::UI_FONTS` 里的 key，如 `msyh`）；空串 = 用默认字体。
+    pub ui_font: String,
+    /// 汉字列宽（像素），默认 56。
+    pub hanzi_width: i32,
+    /// 是否显示汉字列；false 时主窗不画这一列（宽度也一并省掉）。
+    pub hanzi_show: bool,
+    /// 拼音列宽（像素），默认 80。
+    pub pinyin_width: i32,
+    /// 是否显示拼音列。
+    pub pinyin_show: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             view_rows: VIEW_ROWS_DEFAULT,
+            view_rows_min: None,
+            view_rows_max: None,
             pinyin_path: def_pinyin(),
             schemas: vec![
                 SchemaConfig::from_key("wubi86"),
@@ -140,6 +166,11 @@ impl Default for Config {
                 SchemaConfig::from_key("wubi06"),
             ],
             dark_mode: true,
+            ui_font: String::new(),
+            hanzi_width: HANZI_WIDTH_DEFAULT,
+            hanzi_show: true,
+            pinyin_width: PINYIN_WIDTH_DEFAULT,
+            pinyin_show: true,
         }
     }
 }
@@ -159,8 +190,11 @@ impl Config {
 
     /// 解析配置文件文本（TOML 的扁平子集：`key = 值` 与 `[表名]` 两种行）。
     ///
-    /// - 文件顶部（第一个 `[表]` 之前）：`view_rows`、`pinyin_path`、`dark_mode`，
-    ///   以及旧版的扁平键 `wubi86_path` / `font86_path` 等（老配置照旧能读）。
+    /// - 文件顶部（第一个 `[表]` 之前）：`view_rows_min` / `view_rows_max`、`dark_mode`、
+    ///   `ui_font`，以及旧版的扁平键 `view_rows` / `pinyin_path` / `hanzi_width` / `pinyin_show`
+    ///   等（老配置照旧能读）。
+    /// - `[hanzi]` / `[pinyin]` 两段：`width`（列宽）+ `show`（是否显示），`[pinyin]` 还有
+    ///   `path`（拼音码表路径），都不当作码表。
     /// - 每个 `[表]`：只要里面出现 `column_name` / `column_width` / `spelling_path` /
     ///   `font_path` / `font_family` 中任意一个，就当作一套码表，**按出现顺序排成一列**。
     ///   表名随便起（`[wubi07]`、`[97版]` 都行），段里没写的键用该表名的默认值。
@@ -182,7 +216,7 @@ impl Config {
             }
         }
 
-        // 全局块：拼音路径、明暗、旧版扁平键。
+        // 全局块：拼音路径、明暗、行数、汉字/拼音两列、界面字体，以及旧版扁平键。
         if let Some((_, lines)) = blocks.first() {
             for line in lines {
                 let Some((k, v)) = line.split_once('=') else {
@@ -190,22 +224,14 @@ impl Config {
                 };
                 let key = k.trim();
                 let raw = v.trim();
-                if key == "dark_mode" {
-                    cfg.dark_mode = raw.starts_with("true");
+                if apply_global_key(&mut cfg, key, raw) {
                     continue;
                 }
-                if key == "view_rows" {
-                    if let Some(n) = parse_view_rows(raw) {
-                        cfg.view_rows = n;
-                    }
-                    continue;
-                }
+                // 旧版扁平写法：按固定顺序套到前三套上。
                 let Some(val) = unquote(raw) else {
                     continue;
                 };
                 match key {
-                    "pinyin_path" => cfg.pinyin_path = val,
-                    // 旧版扁平写法：按固定顺序套到前三套上。
                     "wubi86_path" => cfg.schemas[0].spelling_path = val,
                     "wubi98_path" => cfg.schemas[1].spelling_path = val,
                     "wubi06_path" => cfg.schemas[2].spelling_path = val,
@@ -229,20 +255,44 @@ impl Config {
                 let Some((k, v)) = line.split_once('=') else {
                     continue;
                 };
-                match k.trim() {
-                    "dark_mode" => cfg.dark_mode = v.trim().starts_with("true"),
-                    "view_rows" => {
-                        if let Some(n) = parse_view_rows(v.trim()) {
-                            cfg.view_rows = n;
+                apply_global_key(&mut cfg, k.trim(), v.trim());
+            }
+            // `[hanzi]` / `[pinyin]`：只有 width / show 两个键，单独解析，别按码表收成一列。
+            let is_hanzi = name.eq_ignore_ascii_case("hanzi");
+            let is_pinyin = name.eq_ignore_ascii_case("pinyin");
+            if is_hanzi || is_pinyin {
+                for line in lines {
+                    let Some((k, v)) = line.split_once('=') else {
+                        continue;
+                    };
+                    let (key, raw) = (k.trim(), v.trim());
+                    match key {
+                        // `[pinyin]` 里的 `path`：拼音码表路径（原来写在文件顶部的 pinyin_path）。
+                        "path" if is_pinyin => {
+                            if let Some(val) = unquote(raw) {
+                                cfg.pinyin_path = val;
+                            }
                         }
-                    }
-                    "pinyin_path" => {
-                        if let Some(val) = unquote(v.trim()) {
-                            cfg.pinyin_path = val;
+                        "width" => {
+                            if let Some(w) = parse_front_width(raw) {
+                                if is_hanzi {
+                                    cfg.hanzi_width = w;
+                                } else {
+                                    cfg.pinyin_width = w;
+                                }
+                            }
                         }
+                        "show" => {
+                            if is_hanzi {
+                                cfg.hanzi_show = raw.starts_with("true");
+                            } else {
+                                cfg.pinyin_show = raw.starts_with("true");
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
+                continue;
             }
             let is_schema = lines.iter().any(|line| {
                 line.split_once('=')
@@ -285,6 +335,7 @@ impl Config {
                             sc.font_family = val;
                         }
                     }
+                    "show" => sc.show = raw.starts_with("true"),
                     _ => {}
                 }
             }
@@ -311,14 +362,44 @@ impl Config {
             "# WindInput_Dict 配置（程序目录）。带反斜杠的路径用单引号原样保存，改完重启生效。\n\
              # 路径可写绝对路径，也可写相对程序目录的路径（开头 \\ 可省），如 \\data\\pinyin_map.txt。\n\
              # 每套码表占一个 [表]，表名随意；想多一列就复制一段改个表名，填好五个键。\n\
-             # view_rows 主窗结果区显示几行（1~10，默认 3），窗口高度按它算。\n",
+             # view_rows_min / view_rows_max 是行数区间（结果少时收到 min、多时到 max）。\n\
+             # ui_font 界面字体：msyh 雅黑 / deng 等线 / simsun 宋体 / simhei 黑体 / simkai 楷体 / segoe。\n\
+             # [hanzi] / [pinyin] 两段：width 列宽（30~400），show 是否显示这一列；\n\
+             # [pinyin] 里另有 path 拼音码表路径。\n",
         );
-        text.push_str(&format!("view_rows = {}\n", self.view_rows));
-        text.push_str("pinyin_path = ");
-        push_quoted(&mut text, &self.pinyin_path);
-        text.push('\n');
+        // 行数区间：只有设过才写（没设就是「跟随默认行数」，读回来仍是 None，能原样往返）。
+        let lo = self
+            .view_rows_min
+            .map(|v| v.clamp(VIEW_ROWS_MIN, VIEW_ROWS_MAX));
+        let hi = self
+            .view_rows_max
+            .map(|v| v.clamp(lo.unwrap_or(VIEW_ROWS_MIN), VIEW_ROWS_MAX));
+        if let Some(lo) = lo {
+            text.push_str(&format!("view_rows_min = {lo}\n"));
+        }
+        if let Some(hi) = hi {
+            text.push_str(&format!("view_rows_max = {hi}\n"));
+        }
         text.push_str("dark_mode = ");
         text.push_str(if self.dark_mode { "true" } else { "false" });
+        text.push('\n');
+        text.push_str("ui_font = ");
+        push_quoted(&mut text, &self.ui_font);
+        text.push('\n');
+
+        // 汉字列 / 拼音列各自一段：这两个不是码表，只是列宽与显示开关。
+        text.push_str("\n# 汉字列：width 列宽（30~400），show 是否显示这一列。\n[hanzi]\n");
+        text.push_str(&format!("width = {}\n", self.hanzi_width));
+        text.push_str("show = ");
+        text.push_str(if self.hanzi_show { "true" } else { "false" });
+        text.push('\n');
+        text.push_str("\n# 拼音列：path 拼音码表，width 列宽（30~400），show 是否显示这一列。\n[pinyin]\n");
+        text.push_str("path = ");
+        push_quoted(&mut text, &self.pinyin_path);
+        text.push('\n');
+        text.push_str(&format!("width = {}\n", self.pinyin_width));
+        text.push_str("show = ");
+        text.push_str(if self.pinyin_show { "true" } else { "false" });
         text.push('\n');
 
         for (i, sc) in self.schemas.iter().enumerate() {
@@ -326,7 +407,7 @@ impl Config {
             text.push('\n');
             text.push_str(&format!(
                 "# {}：column_name 表头列名，column_width 列宽（像素），\n\
-                 # spelling_path 拆字码表，font_path / font_family 字根字体。\n",
+                 # spelling_path 拆字码表，font_path / font_family 字根字体，show 是否显示这一列。\n",
                 sc.column_name
             ));
             text.push_str(&format!("[{key}]\n"));
@@ -334,6 +415,9 @@ impl Config {
             push_quoted(&mut text, &sc.column_name);
             text.push('\n');
             text.push_str(&format!("column_width = {}\n", sc.column_width));
+            text.push_str("show = ");
+            text.push_str(if sc.show { "true" } else { "false" });
+            text.push('\n');
             text.push_str("spelling_path = ");
             push_quoted(&mut text, &sc.spelling_path);
             text.push('\n');
@@ -421,6 +505,65 @@ fn parse_view_rows(raw: &str) -> Option<i32> {
         return None;
     }
     Some(n.clamp(VIEW_ROWS_MIN, VIEW_ROWS_MAX))
+}
+
+/// 全局键：写在文件顶部（或手滑写进某个表里也照收）。认了就返回 true。
+///
+/// 值和码表段里那几个键不冲突，都是原型界面能改的东西：行数、明暗、字体、
+/// 汉字/拼音两列的列宽与显示。
+fn apply_global_key(cfg: &mut Config, key: &str, raw: &str) -> bool {
+    match key {
+        "dark_mode" => cfg.dark_mode = raw.starts_with("true"),
+        "view_rows" => {
+            if let Some(n) = parse_view_rows(raw) {
+                cfg.view_rows = n;
+            }
+        }
+        "view_rows_min" => {
+            if let Some(n) = parse_view_rows(raw) {
+                cfg.view_rows_min = Some(n);
+            }
+        }
+        "view_rows_max" => {
+            if let Some(n) = parse_view_rows(raw) {
+                cfg.view_rows_max = Some(n);
+            }
+        }
+        "pinyin_path" => {
+            if let Some(val) = unquote(raw) {
+                cfg.pinyin_path = val;
+            }
+        }
+        "ui_font" => {
+            // 手改文件时常忘了引号，这里裸词也认（`ui_font = simsun`）。
+            let val = unquote(raw).unwrap_or_else(|| raw.to_owned());
+            cfg.ui_font = val.trim().to_owned();
+        }
+        "hanzi_width" => {
+            if let Some(w) = parse_front_width(raw) {
+                cfg.hanzi_width = w;
+            }
+        }
+        "hanzi_show" => cfg.hanzi_show = raw.starts_with("true"),
+        "pinyin_width" => {
+            if let Some(w) = parse_front_width(raw) {
+                cfg.pinyin_width = w;
+            }
+        }
+        "pinyin_show" => cfg.pinyin_show = raw.starts_with("true"),
+        _ => return false,
+    }
+    true
+}
+
+/// 汉字/拼音列宽：与码表列宽分开，下限 30（界面上也是这样），越界钳、写坏回落默认。
+fn parse_front_width(raw: &str) -> Option<i32> {
+    let digits: String = raw.chars().filter(|c| *c != '_').collect();
+    let w: i32 = digits.trim().parse().ok()?;
+    if w <= 0 {
+        return None;
+    }
+    Some(w.clamp(FRONT_WIDTH_MIN, FRONT_WIDTH_MAX))
 }
 
 /// 解析 TOML 字符串值：支持字面量（单引号，`X:\a\b` 原样）与基本字符串（双引号，识别转义）。
@@ -706,15 +849,49 @@ font_family = '字根06'
         // 写在某个表里也认（手改文件很容易写错位置）。
         assert_eq!(Config::parse("[ui]\nview_rows = 4\n").view_rows, 4);
 
-        // 写回时它在文件最上面（第一个有效行），且能往返。
+        // 写回时不再写 `view_rows`（只留 min/max 两键），区间两键能往返。
         let mut c = Config::default();
         c.view_rows = 6;
+        c.view_rows_min = Some(4);
+        c.view_rows_max = Some(6);
         let text = c.to_toml();
-        let first = text
-            .lines()
-            .find(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'));
-        assert_eq!(first, Some("view_rows = 6"));
-        assert_eq!(Config::parse(&text).view_rows, 6);
+        assert!(
+            !text.lines().any(|l| l.trim_start().starts_with("view_rows =")),
+            "不应再写 view_rows"
+        );
+        let back = Config::parse(&text);
+        assert_eq!((back.view_rows_min, back.view_rows_max), (Some(4), Some(6)));
+    }
+
+    #[test]
+    fn hanzi_and_pinyin_have_their_own_sections() {
+        let mut c = Config::default();
+        c.hanzi_width = 94;
+        c.hanzi_show = false;
+        c.pinyin_width = 72;
+        c.pinyin_show = false;
+        let text = c.to_toml();
+        assert!(text.contains("[hanzi]\nwidth = 94\nshow = false"), "{text}");
+        assert!(
+            text.contains(&format!(
+                "[pinyin]\npath = '{}'\nwidth = 72\nshow = false",
+                c.pinyin_path
+            )),
+            "{text}"
+        );
+        // 这两段不能被当成码表收进列里。
+        let back = Config::parse(&text);
+        assert_eq!(back.schemas.len(), 3);
+        assert_eq!((back.hanzi_width, back.hanzi_show), (94, false));
+        assert_eq!((back.pinyin_width, back.pinyin_show), (72, false));
+        assert_eq!(back.pinyin_path, c.pinyin_path);
+        // 旧版扁平键仍能读，老配置不失效。
+        let old = Config::parse(
+            "hanzi_width = 70\nhanzi_show = false\npinyin_show = false\npinyin_path = 'X:\\py.txt'\n",
+        );
+        assert_eq!((old.hanzi_width, old.hanzi_show), (70, false));
+        assert!(!old.pinyin_show);
+        assert_eq!(old.pinyin_path, r"X:\py.txt");
     }
 
     #[test]
@@ -768,8 +945,10 @@ font_family = '字根06'
             assert!(text.contains(key), "缺少 {key}");
         }
         assert!(text.contains("column_width = 100"));
-        // 分表之后不能再有全局键混在表里：pinyin_path 必须在第一个「行首的 [」之前。
+        // 头部只留全局键：路径都进了各自的段（pinyin_path → [pinyin] 的 path）。
         let first_table = text.find("\n[").unwrap();
-        assert!(text[..first_table].contains("pinyin_path"));
+        let head = &text[..first_table];
+        assert!(!head.contains("pinyin_path"), "全局段不该再有路径：{head}");
+        assert!(text.contains("[pinyin]\npath = '"), "{text}");
     }
 }

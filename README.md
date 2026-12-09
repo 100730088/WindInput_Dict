@@ -2,7 +2,7 @@
 
 一个用于 **五笔反查** 的小工具：输入五笔编码、汉字、拼音或 Unicode 码位，同屏并列列出汉字、拼音，以及多套五笔方案（默认 86 / 98 / 新世纪）的编码与拆字字根。
 
-纯 Rust + [windui](https://crates.io/crates/windui) 0.39.1（Direct2D 后端），单个 exe 约 **1.5 MB**，无运行库依赖。
+纯 Rust + [egui](https://crates.io/crates/egui) 0.38（[eframe](https://crates.io/crates/eframe)，glow/OpenGL 后端），无边框透明窗与全部控件自绘，单个 exe 约 **3.8 MB**，无运行库依赖。
 
 ![主窗口](docs/主窗口.png)
 
@@ -15,25 +15,33 @@
   - Unicode：`U+7684` / `u+7684`
 - **同屏多方案并列**：一套码表一列，列名与列宽都从配置读，想加几套就加几段
 - **拆字字根**：每列可配自己的 TTF 与字体家族，字根字形不串列
+- **列可隐藏**：汉字列、拼音列、任意一套码表都能单独关掉，窗口宽度跟着变
 - **空白查询显示常用字**，启动即可用
+- **窗口置顶**：标题栏的图钉键一键开关，默认开
 - **可挂进清风输入法**：命令直通车把上次上屏的字当参数传入，一键反查（见下文）
-- 深浅色主题切换，记住上次选择
+- 深浅色主题切换，记住上次选择；界面字体可选（雅黑 / 等线 / 宋体 / 黑体 / 楷体 / Segoe UI）
+- 内置「帮助」窗口，只讲怎么用
 
 ![多行示例](docs/多行示例.png)
 
 ## 使用
 
-启动后输入框已自动聚焦，直接打字、回车查询；列表随输入实时刷新。
+启动后输入框已自动聚焦，直接打字，列表随输入实时刷新。
 
 | 操作 | 说明 |
 | --- | --- |
 | 输入框内打字 | 实时查询 |
-| `↑` / `↓` | 上下滚一行 |
-| `PgUp` / `PgDn` | 翻一屏（一屏 = `view_rows` 行） |
-| 鼠标滚轮 | 一格滚一屏；停手后自动吸附到整行，不会停在半行 |
-| 左键点列表行 | 仅收回焦点到输入框（不复制） |
-| **右键点列表行 → 复制** | 复制该行的汉字 + 拼音 + 各方案编码与字根 |
-| `☰` 菜单 | 「切换深色 / 浅色」「设置」「帮助」（简要使用说明，含清风直通车配置） |
+| `↑` / `↓` | 上下一条 |
+| `PgUp` / `PgDn` | 翻一屏（一屏 = 当前显示行数） |
+| 鼠标滚轮 | 一格翻一屏 |
+| **右键点列表行** | 复制该行的汉字 + 拼音 + 各方案编码与字根 |
+| 点搜索框右侧 `✕` | 清空输入 |
+| 拖标题栏空白处 | 移动窗口 |
+| `☰` 菜单 | 「切换深色 / 浅色」「界面设置」「路径设置」「帮助」 |
+| 标题栏图钉键 | 开关窗口置顶（默认开） |
+| `✕` 或 `Esc` | 退出程序（菜单展开时 `Esc` 只收起菜单） |
+
+![菜单](docs/菜单.png)
 
 也可带初始查询启动，方便做成快捷方式或命令行调用：
 
@@ -48,10 +56,10 @@ WindInput_Dict.exe --query rqyy
 把这段加到清风输入法的**命令直通车**里，即可把**上次上屏的字**作为参数传进来，直接查出它的三套五笔编码与字根：
 
 ```
-$CC("📕 小词典", proc.run("${USER_DATA}\Tools\清风小字典\WindInput_Dict.exe",last()))
+$CC("小词典", proc.run("${USER_DATA}\Tools\清风小词典\WindInput_Dict.exe",last()))
 ```
 
-- `$CC("菜单文字", 命令)`：加一条直通车命令，菜单里显示为「📕 小词典」
+- `$CC("菜单文字", 命令)`：加一条直通车命令，菜单里显示为「小词典」（前面可以再放个图标）
 - `last()`：上次上屏的内容，会作为第一个位置参数传给 exe，程序启动即按它查询
 - `${USER_DATA}`：清风输入法的用户数据目录，按你实际放置的路径改（也可换成绝对路径）
 
@@ -59,20 +67,33 @@ $CC("📕 小词典", proc.run("${USER_DATA}\Tools\清风小字典\WindInput_Dic
 
 ## 配置
 
-配置写在 **exe 同目录的 `config.toml`**，改完启动生效；设置窗口保存后立即重载（列名、列宽、字体变更重启窗口后生效）。若文件不存在，程序用内置默认值（指向 `X:\Program\WindInput\data\...` 的原始码表路径），在设置里改好保存即会生成 `config.toml`。
+配置写在 **exe 同目录的 `config.toml`**，改完启动生效；设置窗口保存后立即重载（列名、列宽、字体变更重启窗口后生效）。若文件不存在，程序用内置默认值，在设置里改好保存即会生成 `config.toml`。
 
 ```toml
-# 主窗结果区显示几行（1~10，默认 3），窗口高度按它算
-view_rows = 3
-pinyin_path = '\data\pinyin_map.txt'
+# 行数区间：结果少时窗口收到 min 行，多时到 max 行
+view_rows_min = 1
+view_rows_max = 3
 dark_mode = true
+ui_font = 'msyh'          # msyh 雅黑 / deng 等线 / simsun 宋体 / simhei 黑体 / simkai 楷体 / segoe
 
-# 一套码表 = 一个表，五个键：
-# column_name 表头列名 / column_width 列宽（像素，40~400）
+# 汉字列
+[hanzi]
+width = 60
+show = true
+
+# 拼音列（path = 拼音码表）
+[pinyin]
+path = '\data\pinyin_map.txt'
+width = 80
+show = true
+
+# 一套码表 = 一个表，六个键：
+# column_name 表头列名 / column_width 列宽（像素，30~400）/ show 是否显示这一列
 # spelling_path 拆字码表 / font_path 字根字体（空 = 界面默认字体）/ font_family 字体家族名
 [wubi86]
 column_name = '五笔86'
 column_width = 100
+show = true
 spelling_path = '\data\wubi86_spelling.txt'
 font_path = '\data\文楷字根.ttf'
 font_family = '文楷字根'
@@ -84,32 +105,41 @@ font_family = '文楷字根'
 
 - 绝对路径：`X:\Program\WindInput\data\pinyin_map.txt`
 - **相对程序目录**：`\data\pinyin_map.txt`（开头反斜杠可省，正斜杠也认）→ `<exe 目录>\data\pinyin_map.txt`
-- 空串：视为未配置，程序会在状态栏提示
+- 空串：视为未配置，程序会在提示里说明
 
 ### 增加一套码表 / 一列
 
-在 `config.toml` 里复制一整段 `[wubi86]`，改成新表名（表名随意，不能重复），填好五个键即可：
+在 `config.toml` 里复制一整段 `[wubi86]`，改成新表名（表名随意，不能重复），填好六个键即可：
 
 ```toml
 [wubi07]
 column_name = '五笔07'
 column_width = 90
+show = true
 spelling_path = '\data\07_spelling.txt'
 font_path = '\data\文楷字根.ttf'
 font_family = '文楷字根'
 ```
 
-程序按段在文件里的**出现顺序**成列，窗口宽度自动按 `列宽之和` 重算：
+程序按段在文件里的**出现顺序**成列，窗口宽度自动按列宽之和重算：
 
 ```
-窗口宽 = 左右内边距 20 + 汉字列 60 + 拼音列 84 + 间隔 8 + 各列宽之和 + 滚动条余量 6
+窗口宽 = 左内边距 8 + 汉字列 + 拼音列 + 各码表列宽之和（右内边距 0）
 ```
 
-判定规则：段里只要出现上述五个键中的一个，就当作一套码表，没写的键用默认值；其它段会被忽略，因此配置里可以放自己的注释段。旧版扁平写法（`wubi86_path`、`font86_path`、`font86_family` 等）仍兼容。
+判定规则：段里只要出现上述六个键中的一个，就当作一套码表，没写的键用默认值；其它段会被忽略，因此配置里可以放自己的注释段。旧版扁平写法（`view_rows`、`pinyin_path`、`wubi86_path` 等）仍兼容。
 
-设置窗口也支持逐项编辑（含列名、列宽、三个路径、字体家族），保存时写回 `config.toml`。
+设置窗口也支持逐项编辑（含列名、列宽、列隐藏、三个路径、字体家族）；「应用」只让本次运行生效，「保存并重载」才写回 `config.toml`。
 
-![设置窗口](docs/设置窗口.png)
+![界面设置](docs/界面设置.png)
+
+![路径设置](docs/路径设置.png)
+
+## 帮助窗口
+
+`☰` → 「帮助」打开独立窗口，正文只讲操作：检索、看结果、翻页、复制、窗口与标题栏、设置，末尾附清风直通车的接法。`Esc` 只关帮助窗口，不会退出程序。
+
+![帮助](docs/帮助.png)
 
 ## 数据文件格式
 
@@ -130,7 +160,7 @@ U+5DE5: gōng,gong  # 工
 
 ## 构建
 
-需要 Rust 稳定版工具链（edition 2021）与 Windows 的 MSVC 编译环境。
+需要 Rust 稳定版工具链（edition 2021）。本机用的是 `x86_64-pc-windows-gnu`，MSVC 工具链同样可以编。
 
 ```bash
 cargo build --release
@@ -138,29 +168,21 @@ cargo build --release
 
 产物：`target/release/WindInput_Dict.exe`，拷到任意目录，旁边放 `config.toml` 与 `data\` 即可运行。
 
-体积优化已在 `Cargo.toml` 中做好（约 2.74 MB → 1.5 MB）：
+体积优化已在 `Cargo.toml` 中做好（约 4.5 MB → 3.8 MB）：
 
-- `windui` 关闭默认 features，只留 `d2d`（去掉 SVG 解析与 Wayland）
-- `panic = "abort"`（去栈展开表）
-- `opt-level = "z"` + `lto` + `codegen-units = 1` + `strip`
+- `eframe` 关闭默认特性，只留 `glow` + `system_fonts` + `clipboard`——默认那套会带 wgpu、内置字体和 wayland/x11，Windows 上白背好几 MB
+- `rfd` 同样关默认特性（xdg/wayland 只在 Linux 生效）
+- `opt-level = "z"`（改 `"s"` 反而大 390 KB）+ `lto` + `codegen-units = 1` + `strip` + `panic = "abort"`
+
+再往后只剩两条路：UPX 压缩（可到 1.3 MB，代价是杀软启发式误报）与 nightly 的 `-Zbuild-std` + `panic_immediate_abort`（约再省 200 KB）。框架本身的大头是 egui 0.38 的 `vello_cpu`（CPU 光栅器）、`harfrust`（文本整形）、`skrifa`/`read-fonts`（字体解析），这三个是 epaint 的硬依赖，没有 feature 能关。
 
 ## 测试
 
 ```bash
-cargo test        # 21 项：配置解析/回落/钳制、码表解析、拼音归一、四种查询
+cargo test        # 19 项：配置解析/回落/钳制、码表解析、拼音归一、四种查询
 ```
 
-`tools/` 下是开发期的 Windows UI 自动化校验脚本（Python + ctypes，`PostMessage` / `PrintWindow`），与运行时无关：
-
-| 脚本 | 用途 |
-| --- | --- |
-| `shot_settings.py` | 按标题找窗口并截图 |
-| `key_check.py` | 方向键 / 翻页像素级校验 |
-| `wheel_check.py` | 滚轮一格滚几行 |
-| `notch_check.py` | 吸附是否落在整行 |
-| `rows_check.py` | 改 `view_rows` 后窗口高度 |
-| `width_ui_check.py` | 设置里改列宽能否落盘并让窗口变宽 |
-| `config_check.py` | 配置读写往返校验 |
+`tools/` 下是开发期的 Windows UI 自动化校验脚本（Python + ctypes，找窗口、模拟点击、像素比对），与运行时无关；`tools/shots_v1.py` 用来重拍 README 里这组截图。
 
 ## 目录结构
 
@@ -177,14 +199,17 @@ WindInput_Dict/
 ├─ docs/                       # 截图
 ├─ tools/                      # 开发期 UI 校验脚本
 └─ src/
-   ├─ main.rs                  # 窗口、布局、交互、事件
+   ├─ main.rs                  # 窗口、标题栏、列表、设置/帮助窗口、交互
    ├─ config.rs                # config.toml 解析/生成、路径解析
-   └─ engine.rs                # 码表加载、拼音索引、查询
+   ├─ engine.rs                # 码表加载、拼音索引、查询
+   ├─ fonts.rs                 # 系统字体与字根字体注册
+   └─ win_edge.rs              # 去掉无边框窗顶部那 1px 非客户区
 ```
 
 ## 已知限制
 
-- 只在 Windows 上验证（依赖 windui 的 d2d 后端与自绘无边框窗口）
-- 单次查询最多返回 200 行
+- 只在 Windows 上验证（自绘无边框窗 + winit/OpenGL）
+- 单次查询最多返回 500 行
 - 码表与拼音表全量读入内存，启动耗时随码表体积增长（当前三套码表合计约 2.7 MB）
-- 列表不支持拖选复制，复制请用右键菜单
+- 列表不支持拖选复制，复制请用右键
+- 「帮助」窗口里按 `Esc` 只关自身；程序退出请用标题栏 `✕` 或在主窗口按 `Esc`
