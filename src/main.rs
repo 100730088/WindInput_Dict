@@ -298,6 +298,39 @@ fn initial_query(args: &[String]) -> String {
     args.join("")
 }
 
+/// 居中偏下的启动位置。`mon`（显示器尺寸）与 `want`（窗口尺寸）都是 egui point 单位。
+fn centered_start(mon: egui::Vec2, want: egui::Vec2) -> egui::Pos2 {
+    let x = ((mon.x - want.x) * 0.5).max(0.0);
+    let y = (((mon.y - want.y) * 0.5) + mon.y * START_Y_BIAS).max(0.0);
+    egui::pos2(x, y)
+}
+
+/// 启动时拿主屏尺寸（换算成 egui point）。窗口创建时就要用，
+/// 等第一帧从 `viewport().monitor_size` 拿已经晚了——会先在左上角闪一下。
+#[cfg(windows)]
+fn startup_monitor_size() -> Option<egui::Vec2> {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetSystemMetrics(index: i32) -> i32;
+        fn GetDpiForSystem() -> u32;
+    }
+    const SM_CXSCREEN: i32 = 0;
+    const SM_CYSCREEN: i32 = 1;
+    let dpi = unsafe { GetDpiForSystem() };
+    let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
+    let w = unsafe { GetSystemMetrics(SM_CXSCREEN) } as f32;
+    let h = unsafe { GetSystemMetrics(SM_CYSCREEN) } as f32;
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    Some(egui::vec2(w / scale, h / scale))
+}
+
+#[cfg(not(windows))]
+fn startup_monitor_size() -> Option<egui::Vec2> {
+    None
+}
+
 fn main() -> eframe::Result<()> {
     let raw = read_raw();
     let cfg = resolved(&raw);
@@ -314,10 +347,18 @@ fn main() -> eframe::Result<()> {
     };
     let dark = raw.dark_mode;
 
+    // 启动位置在窗口创建时就定好（Win32 提前算），第一帧只做兜底校准。
+    // 若放到第一帧的 place_start() 里发 OuterPosition，会先在左上角闪一下。
+    let want_size = egui::vec2(cols.window_width(), window_height(rows));
+    let start_pos = startup_monitor_size().map(|mon| centered_start(mon, want_size));
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([want_size.x, want_size.y])
+        .with_decorations(false);
+    if let Some(p) = start_pos {
+        viewport = viewport.with_position(p);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([cols.window_width(), window_height(rows)])
-            .with_decorations(false)
+        viewport: viewport
             // 透明 + 自绘圆角底：圆角外面就是桌面，2px 圆角才真圆（同 WindInput_Symbol）。
             // 顶上那 1px 深色非客户区由 `win_edge` 接管 WM_NCCALCSIZE 去掉。
             .with_transparent(true)
@@ -522,8 +563,8 @@ impl App {
         }
     }
 
-    /// 启动摆位：水平居中，竖直中心再往下 `START_Y_BIAS`（占屏高的比例）。
-    /// 第一帧才拿得到显示器尺寸，所以放在 `ui()` 里、只做一次。
+    /// 启动摆位兜底：窗口在 `main()` 里已按 Win32 算好的位置创建（见 `with_position`），
+    /// 这里只在创建时未能拿到显示器尺寸的情况下补一次。正常路径下位置已经对了。
     fn place_start(&mut self, ctx: &egui::Context) {
         if self.placed {
             return;
@@ -533,9 +574,8 @@ impl App {
             return;
         };
         let want = vec2(self.cols.window_width(), window_height(self.rows()));
-        let x = ((mon.x - want.x) * 0.5).max(0.0);
-        let y = (((mon.y - want.y) * 0.5) + mon.y * START_Y_BIAS).max(0.0);
-        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(x, y)));
+        let p = centered_start(mon, want);
+        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(p));
         self.placed = true;
     }
 
