@@ -14,7 +14,7 @@
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const GWLP_WNDPROC: i32 = -4;
 const WM_NCCALCSIZE: u32 = 0x0083;
@@ -55,6 +55,7 @@ pub enum Win {
     Main,
     UiSettings,
     PathSettings,
+    DictSettings,
     Help,
 }
 
@@ -63,44 +64,56 @@ impl Win {
         match self {
             Win::Main => "WindInput_Dict",
             Win::UiSettings => "界面设置",
-            Win::PathSettings => "路径设置",
+            Win::PathSettings => "反查设置",
+            Win::DictSettings => "注释设置",
             Win::Help => "帮助",
         }
     }
 
-    /// 每个窗口只处理一次（窗口是复用创建的，多次调用没有意义）。
-    fn once(self) -> &'static Once {
-        static MAIN: Once = Once::new();
-        static UI: Once = Once::new();
-        static PATH: Once = Once::new();
-        static HELP: Once = Once::new();
+    /// 「这一窗已经修好了」的标志。**成功之后才置位**，失败留着下次再试。
+    fn done(self) -> &'static AtomicBool {
+        static MAIN: AtomicBool = AtomicBool::new(false);
+        static UI: AtomicBool = AtomicBool::new(false);
+        static PATH: AtomicBool = AtomicBool::new(false);
+        static DICT: AtomicBool = AtomicBool::new(false);
+        static HELP: AtomicBool = AtomicBool::new(false);
         match self {
             Win::Main => &MAIN,
             Win::UiSettings => &UI,
             Win::PathSettings => &PATH,
+            Win::DictSettings => &DICT,
             Win::Help => &HELP,
         }
     }
 }
 
-/// 把窗口最上面那 1px 非客户区去掉。按标题找窗口，找不到就安静跳过。
+/// 把窗口最上面那 1px 非客户区去掉。按标题找窗口，找不到就下次再试。
+///
+/// **为什么不用 `Once`**：设置窗是在主窗的绘制回调里 `show_viewport_immediate` 创建的，
+/// 第一次进到这里时 winit 可能还没把窗口注册上，`FindWindowW` 返回 0。
+/// 用 `Once` 的话这一次失败就永久跳过，那两条顶上多出来的 1px 就再也修不掉
+/// （反查设置窗左右顶上那条竖边就是它）。改成原子标志：**成功了才置位**。
 pub fn fix_top_edge(win: Win) {
-    win.once().call_once(|| {
-        let mut wide: Vec<u16> = OsStr::new(win.title()).encode_wide().collect();
-        wide.push(0);
-        unsafe {
-            let hwnd = FindWindowW(std::ptr::null(), wide.as_ptr());
-            if hwnd == 0 {
-                return;
-            }
-            let old = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
-            if old == 0 || GetPropW(hwnd, PROP_NAME.as_ptr()) != 0 {
-                return;
-            }
-            SetPropW(hwnd, PROP_NAME.as_ptr(), old);
-            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, wnd_proc as usize as isize);
-            // 逼一次 WM_NCCALCSIZE，新客户区立刻生效。
-            SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_FRAMECHANGED);
+    if win.done().load(Ordering::Relaxed) {
+        return;
+    }
+    let mut wide: Vec<u16> = OsStr::new(win.title()).encode_wide().collect();
+    wide.push(0);
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), wide.as_ptr());
+        if hwnd == 0 {
+            return;
         }
-    });
+        let old = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+        if old == 0 || GetPropW(hwnd, PROP_NAME.as_ptr()) != 0 {
+            // 已经装过了（别的路径设好的），算完成。
+            win.done().store(true, Ordering::Relaxed);
+            return;
+        }
+        SetPropW(hwnd, PROP_NAME.as_ptr(), old);
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, wnd_proc as usize as isize);
+        // 逼一次 WM_NCCALCSIZE，新客户区立刻生效。
+        SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_FRAMECHANGED);
+        win.done().store(true, Ordering::Relaxed);
+    }
 }

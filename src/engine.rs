@@ -17,6 +17,34 @@ struct SchemaTable {
     by_char: HashMap<char, Vec<EntryData>>,
 }
 
+/// 一份注释词库（Rime `.dict.yaml`）：词条表 + 三个索引。
+///
+/// 头部 `columns:` 声明的列序决定读哪几列（见 `parse_columns`）：`comment` 必填，
+/// `text`（字/词）与 `code`（编码）至少填一个。索引两样都建：
+/// 查「苹果」走 text、查「pingguo」走 code，命中同一条。
+#[derive(Default)]
+struct CommentTable {
+    /// 显示用的词库名（`[comment_xx]` 里的 `name`）。
+    name: String,
+    /// 这一份是否参与查询（`show = false` 的照样加载，只是不查也不算高度）。
+    show: bool,
+    /// 词条：(显示名, 释义)。按文件顺序，同键取第一份。
+    entries: Vec<(String, String)>,
+    /// 与 `entries` 一一对应的编码（text 列优先作显示名时，码仍保留一份）。
+    codes: Vec<String>,
+    /// 原样键 → entries 下标（text 列）。
+    exact: HashMap<String, usize>,
+    /// 小写键 → entries 下标（`apple` 也能查到 `Apple`）。
+    lower: HashMap<String, usize>,
+    /// 编码（小写）→ entries 下标。
+    by_code: HashMap<String, usize>,
+    /// 同词多条：词 → 该词在 entries 里的全部下标（同库里的重复词条，释义可能不同）。
+    /// 只在有重复时才建，避免给十几万条词的词典白占一倍内存。
+    dups: HashMap<String, Vec<usize>>,
+    /// 加载失败/为空的说明，显示在释义区。
+    error: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResultRow {
     pub key: String,
@@ -32,6 +60,9 @@ pub struct ResultRow {
 
 pub struct Engine {
     tables: Vec<SchemaTable>,
+    comments: Vec<CommentTable>,
+    /// 注释词库是否已读入（启动时先不读，见 `load_comments`）。
+    comments_loaded: bool,
     pinyin: HashMap<char, Vec<String>>,
     pinyin_index: HashMap<String, Vec<char>>,
     pub errors: Vec<String>,
@@ -98,13 +129,60 @@ impl Engine {
             }
         }
 
+        // 注释词库这里**不读**（见 `load_comments`）：它只给注释模式用，
+        // 8.7 万行 yaml 要 180ms。启动时先让反查能出结果，切到注释再读。
         Self {
             tables,
+            comments: Vec::new(),
+            comments_loaded: false,
             pinyin,
             pinyin_index,
             errors,
             fonts: config.font_families(),
         }
+    }
+
+    /// 读注释词库（3 份，约 180ms）。启动时不调，第一次进注释模式才调。
+    ///
+    /// 也可以一次性在后台调，`App` 那边决定时机；重复调用是空操作。
+    pub fn load_comments(&mut self, config: &Config) {
+        if self.comments_loaded {
+            return;
+        }
+        self.comments_loaded = true;
+        self.comments = config
+            .comments
+            .iter()
+            .map(|cc| {
+                let path = crate::config::resolve_path(&cc.path);
+                let mut table = CommentTable {
+                    name: cc.name.clone(),
+                    show: cc.show,
+                    ..CommentTable::default()
+                };
+                match fs::read_to_string(&path) {
+                    Ok(text) => {
+                        parse_dict_yaml(&text, &mut table);
+                        if table.error.is_empty() && table.entries.is_empty() {
+                            table.error = format!("词库为空（{}）", path.display());
+                        }
+                        if !table.error.is_empty() {
+                            self.errors.push(format!("{}：{}", cc.name, table.error));
+                        }
+                    }
+                    Err(e) => {
+                        table.error = format!("读取失败：{e}（{}）", path.display());
+                        self.errors.push(format!("{}：{e}（{}）", cc.name, path.display()));
+                    }
+                }
+                table
+            })
+            .collect();
+    }
+
+    /// 注释词库是否已读入。
+    pub fn comments_loaded(&self) -> bool {
+        self.comments_loaded
     }
 
     /// 一次查询返回三套编码并列的结果；同一汉字只占一行。
@@ -223,8 +301,7 @@ impl Engine {
             .collect()
     }
 
-    fn build_row(&self, ch: char, rank: u8) -> ResultRow {
-        // 列数跟码表数一致（config.toml 里加一段就多一列）。
+    fn build_row(&self, ch: char, rank: u8) -> ResultRow {        // 列数跟码表数一致（config.toml 里加一段就多一列）。
         let mut codes = vec![String::new(); self.tables.len()];
         let mut roots = vec![String::new(); self.tables.len()];
         let mut unicode = format!("U+{:04X}", ch as u32);
@@ -233,7 +310,8 @@ impl Engine {
             if let Some(list) = table.by_char.get(&ch) {
                 codes[i] = list.iter().map(|e| e.code.clone()).collect::<Vec<_>>().join(" / ");
                 roots[i] = list.iter().map(|e| e.roots.clone()).collect::<Vec<_>>().join(" / ");
-                if let Some(e) = list.first() {
+                // 拆字库没有 Unicode 列，此时保留按字码位生成的 `U+XXXX`。
+                if let Some(e) = list.first().filter(|e| !e.unicode.trim().is_empty()) {
                     unicode = e.unicode.clone();
                 }
             }
@@ -264,6 +342,154 @@ impl Engine {
             matched: matched.to_string(),
         }
     }
+
+    /// 注释模式要显示的行：按配置顺序把各份词库的命中摊平，最多 `limit` 条。
+    ///
+    /// 查法是「整串 → 编码 → 前缀」：
+    /// - 输入 `apple` / `Apple` → 命中 `Apple` 那一条（原样优先，其次忽略大小写）；
+    /// - 输入 `pingguo` → 走 code 索引命中「苹果」（词库声明了 code 列才有）；
+    /// - 前面都没命中、且输入是拉丁字母/数字 → 取词条或编码以它开头的几条，
+    ///   这样边打字边看释义也够用；
+    /// - 输入是汉字（如 `的`）→ 词库里正好有「的」才命中，否则空。
+    pub fn dict_hits(&self, input: &str, limit: usize, mode: crate::config::MatchMode) -> Vec<DictHit> {
+        let q = input.trim();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        // 候选：(匹配等级, 词库顺序, 词条下标)，先全收再统一排序。
+        let mut cands: Vec<(HitRank, usize, usize, usize)> = Vec::new();
+        for (ti, t) in self.comments.iter().enumerate() {
+            if !t.show || !t.error.is_empty() {
+                continue;
+            }
+            for (i, (word, _)) in t.entries.iter().enumerate() {
+                let mut best = HitRank::matches(mode, word, q);
+                // 词条名不匹配时，再看编码（`pingguo` → 「苹果」）。
+                if best.is_none() {
+                    if let Some(code) = t.codes.get(i).filter(|c| !c.is_empty()) {
+                        best = HitRank::matches(mode, code, q).map(|r| match r {
+                            // 编码命中比词条名命中低一档，避免抢在词条前面。
+                            HitRank::Exact => HitRank::Prefix,
+                            other => other,
+                        });
+                    }
+                }
+                if let Some(rank) = best {
+                    cands.push((rank, ti, i, 0));
+                }
+            }
+        }
+        // 排序：先质量，再词库顺序，再文件顺序（词库按权重排，靠前的更常用）。
+        cands.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+
+        // 按词条归并：同一个词在多份词库里都有时，合成一条、各来源各占一块。
+        let mut out: Vec<DictHit> = Vec::new();
+        for (_, ti, i, _) in cands {
+            if out.len() >= limit {
+                break;
+            }
+            let t = &self.comments[ti];
+            let word = t.entries[i].0.clone();
+            let text = t.entries[i].1.clone();
+            let code = t.codes.get(i).cloned().unwrap_or_default();
+            // 同一个词已有一条就并进去；否则新开一行。
+            if let Some(p) = out.iter().position(|h| h.word.eq_ignore_ascii_case(&word)) {
+                // 同一份词库、同一段释义只留一份（Aggies / aggies 这种重复）。
+                let dup = out[p].froms.iter().any(|(f, tx)| *f == t.name && *tx == text);
+                if !dup {
+                    out[p].froms.push((t.name.clone(), text));
+                }
+                if out[p].code.is_empty() {
+                    out[p].code = code;
+                }
+            } else {
+                out.push(DictHit {
+                    word,
+                    code,
+                    froms: vec![(t.name.clone(), text)],
+                });
+            }
+        }
+        out
+    }}
+
+/// 模糊匹配的质量等级，越小越靠前。
+///
+/// 用户选的「模糊」= 精确 > 开头 > 包含 > 子序列（按顺序跳字出现）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum HitRank {
+    /// 完全一样（`apple` → `Apple`）。
+    Exact = 0,
+    /// 以输入开头（`app` → `apple`）。
+    Prefix = 1,
+    /// 中间包含（`ple` → `apple`）。
+    Contains = 2,
+    /// 按顺序跳字出现（`ape` → `apple`）。
+    Subsequence = 3,
+}
+
+impl HitRank {
+    /// 一个候选词对查询词的匹配等级；不匹配返回 None。
+    ///
+    /// 全部按小写比较（`APPLE` 也能查到 `Apple`）。
+    pub fn of(word: &str, query: &str) -> Option<Self> {
+        if query.is_empty() {
+            return None;
+        }
+        let w = word.to_lowercase();
+        let q = query.to_lowercase();
+        if w == q {
+            return Some(Self::Exact);
+        }
+        if w.starts_with(&q) {
+            return Some(Self::Prefix);
+        }
+        if w.contains(&q) {
+            return Some(Self::Contains);
+        }
+        // 子序列：查询词的每个字符按顺序出现即可（中间可以隔字）。
+        let mut it = w.chars();
+        for c in q.chars() {
+            loop {
+                match it.next() {
+                    Some(x) if x == c => break,
+                    Some(_) => continue,
+                    None => return None,
+                }
+            }
+        }
+        Some(Self::Subsequence)
+    }
+
+    /// 按用户选的模式判定：`Exact` 只认完全一致、`Prefix` 认精确与开头、`Fuzzy` 全认。
+    pub fn matches(mode: crate::config::MatchMode, word: &str, query: &str) -> Option<Self> {
+        use crate::config::MatchMode;
+        let rank = Self::of(word, query)?;
+        match mode {
+            MatchMode::Exact if rank != Self::Exact => None,
+            MatchMode::Prefix if rank > Self::Prefix => None,
+            _ => Some(rank),
+        }
+    }
+}
+/// 注释模式的一行（引擎侧）：词条名 / 编码 / 各词库给的释义。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DictHit {
+    pub word: String,
+    pub code: String,
+    /// (词库名, 释义)，按配置里的词库顺序。
+    pub froms: Vec<(String, String)>,
+}
+
+/// 一份词库的状态（给设置窗显示「读到了几条 / 为什么没读到」用）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommentBlock {
+    pub name: String,
+    pub show: bool,
+    /// 加载失败/为空的原因，直接显示在名字后面。
+    pub error: String,
+    /// 读到的词条数。
+    pub entries: usize,
 }
 
 fn common_chars() -> Vec<char> {
@@ -280,7 +506,11 @@ fn parse_wubi(text: &str) -> SchemaTable {
             continue;
         }
         let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() < 4 {
+        // 两种格式都收：
+        //   标准码表 4 列——汉字 / 字根 / 编码 / U+XXXX；
+        //   拆字库   3 列——汉字 / 字根 / 编码（形如 `rqyy→r`），没有 Unicode 列。
+        // 3 列文件只按第一列汉字建索引，不参与编码反查（它的编码列不是纯码）。
+        if fields.len() < 3 {
             continue;
         }
         let Some(character) = fields[0].trim().chars().next() else {
@@ -294,17 +524,205 @@ fn parse_wubi(text: &str) -> SchemaTable {
             character,
             roots: fields[1].to_string(),
             code,
-            unicode: fields[3].trim().to_string(),
+            // 缺 Unicode 列就留空，显示时用字本身的码位兜底（见 build_row）。
+            unicode: fields.get(3).map(|s| s.trim().to_string()).unwrap_or_default(),
         };
-        table
-            .by_code
-            .entry(entry.code.clone())
-            .or_default()
-            .push(entry.clone());
+        if fields.len() >= 4 {
+            table
+                .by_code
+                .entry(entry.code.clone())
+                .or_default()
+                .push(entry.clone());
+        }
         table.by_char.entry(character).or_default().push(entry);
         table.entries += 1;
     }
     table
+}
+
+/// 解析 Rime 词库（`.dict.yaml`）的头部 `columns: [...]`，返回各列的含义与下标。
+///
+/// 规则（按用户要求）：`comment` 列**必须**有；`text`（字/词）与 `code`（编码）
+/// **至少有一个**。列序完全按头部声明的来，不假设固定位置。
+///
+/// 返回 `(text 列下标, code 列下标, comment 列下标)`。缺 comment、或 text/code
+/// 两个都没有时返回 `Err(原因)`，整份词库作废并在释义区显示原因。
+fn parse_columns(header: &str) -> Result<(Option<usize>, Option<usize>, usize), String> {
+    let mut cols: Vec<String> = Vec::new();
+    // 头部可能是折行的 `columns:` 后面跟 `- text` 这类写法，也认单行 `[a, b, c]`。
+    let mut in_columns = false;
+    for line in header.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("columns:") {
+            in_columns = true;
+            let rest = rest.trim();
+            if !rest.is_empty() {
+                // 单行写法：columns: [text, code, weight, comment]
+                push_cols(&mut cols, rest);
+                in_columns = false;
+            }
+            continue;
+        }
+        if in_columns {
+            // 块写法：后面若干行 `- text`
+            if let Some(item) = t.strip_prefix('-') {
+                let name = item.trim().trim_matches(['[', ']', '\'', '"']);
+                if !name.is_empty() {
+                    cols.push(name.to_ascii_lowercase());
+                }
+            } else {
+                in_columns = false;
+            }
+        }
+    }
+
+    if cols.is_empty() {
+        return Err("词库头部没写 columns，认不出哪一列是释义".into());
+    }
+    let find = |want: &str| cols.iter().position(|c| c == want);
+    let text = find("text").or_else(|| find("word"));
+    let code = find("code");
+    let Some(comment) = find("comment") else {
+        return Err(format!("词库缺 comment 列（columns: {}）", cols.join(", ")));
+    };
+    if text.is_none() && code.is_none() {
+        return Err(format!("词库缺 text 与 code 列（columns: {}）", cols.join(", ")));
+    }
+    Ok((text, code, comment))
+}
+
+/// 把 `[text, code, weight, comment]` 或 `text, code` 拆成列名列表。
+fn push_cols(cols: &mut Vec<String>, raw: &str) {
+    for item in raw.trim().trim_matches(['[', ']']).split(',') {
+        let name = item.trim().trim_matches(['[', ']', '\'', '"']);
+        if !name.is_empty() {
+            cols.push(name.to_ascii_lowercase());
+        }
+    }
+}
+
+/// 解析 Rime 词库（`.dict.yaml`）。
+///
+/// 开头那段 `--- … ...` 是 YAML 头部（`name` / `version` / `columns`），
+/// 正文每行按 `columns` 声明的顺序用制表符分隔。
+///
+/// 取两列：**text**（字/词，原样、区分大小写）与 **code**（编码，统一小写），
+/// 索引两边都建——查「苹果」和查「pingguo」都该命中同一条。释义取 **comment** 列。
+/// text 没写但 code 有的词条，就拿 code 当词条显示（反过来同理）。
+fn parse_dict_yaml(text: &str, table: &mut CommentTable) {
+    // 先把头部与正文切开：`---` 与 `...` 之间是头部。
+    let mut header = String::new();
+    let mut body: Vec<&str> = Vec::new();
+    let mut in_header = false;
+    let mut seen_header = false;
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed == "---" {
+            in_header = true;
+            seen_header = true;
+            continue;
+        }
+        if trimmed == "..." {
+            in_header = false;
+            continue;
+        }
+        if in_header {
+            header.push_str(line);
+            header.push('\n');
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        body.push(line);
+    }
+
+    // 有些词库省掉了 `---`，只写 `name:` / `columns:` 然后直接 `...`。
+    // 这种要先从头几行里把 columns 抠出来，再决定正文从哪一行起——
+    // 否则会把整份当默认四列读，真正的释义被当成 code 列。
+    if !seen_header {
+        let mut cols_at: Option<usize> = None;
+        let mut first_body = 0usize;
+        let mut block_mode = false;
+        for (i, raw) in body.iter().enumerate() {
+            let t = raw.trim();
+            if t == "..." {
+                first_body = i + 1;
+                break;
+            }
+            if let Some(rest) = t.strip_prefix("columns:") {
+                cols_at = Some(i);
+                block_mode = rest.trim().is_empty();
+                header.push_str(raw);
+                header.push('\n');
+                continue;
+            }
+            // columns 之后连续的 `- name` 行也算头部。
+            if cols_at.is_some() && block_mode {
+                if t.starts_with('-') {
+                    header.push_str(raw);
+                    header.push('\n');
+                    continue;
+                }
+                first_body = i;
+                break;
+            }
+            if cols_at.is_none() && (t.starts_with("name:") || t.starts_with("version:")) {
+                continue;
+            }
+            first_body = i;
+            break;
+        }
+        body.drain(..first_body);
+    }
+
+    let (text_col, code_col, comment_col) = match parse_columns(&header) {
+        Ok(v) => v,
+        Err(e) => {
+            table.error = e;
+            return;
+        }
+    };
+
+    for line in body {
+        let fields: Vec<&str> = line.split('\t').collect();
+        let get = |i: Option<usize>| {
+            i.and_then(|i| fields.get(i))
+                .map(|s| s.trim())
+                .unwrap_or("")
+                .to_owned()
+        };
+        let word = get(text_col);
+        let code = get(code_col);
+        // text 与 code 只要有内容就收；两个都空（权重行误入等）跳过。
+        if word.is_empty() && code.is_empty() {
+            continue;
+        }
+        // 显示用的词条名：优先 text，没有就退回 code。
+        let display = if word.is_empty() { code.clone() } else { word.clone() };
+        let comment = get(Some(comment_col));
+
+        // 释义之外还留一份编码，复制行文本时能一起带出来。
+        let idx = table.entries.len();
+        table.entries.push((display.clone(), comment));
+        table.codes.push(code.clone());
+        // 同键取第一条：词库按权重从高到低排，第一条就是最该显示的。
+        if table.exact.contains_key(&display) {
+            // 这个词在库里不止一条：记进 dups，查询时把它所有释义都收进来分块显示。
+            table
+                .dups
+                .entry(display.clone())
+                .or_insert_with(|| vec![table.exact[&display]])
+                .push(idx);
+        }
+        table.exact.entry(display.clone()).or_insert(idx);
+        table.lower.entry(display.to_ascii_lowercase()).or_insert(idx);
+        // 编码也建索引：用「pingguo」也能查到「苹果」。
+        if !code.is_empty() {
+            table.by_code.entry(code.to_ascii_lowercase()).or_insert(idx);
+        }
+    }
 }
 
 fn parse_pinyin(text: &str) -> HashMap<char, Vec<String>> {
@@ -385,6 +803,36 @@ mod tests {
         assert_eq!(table.entries, 1);
         assert_eq!(table.by_code["aaaa"][0].character, '工');
         assert_eq!(table.by_char[&'工'][0].code, "aaaa");
+    }
+
+    #[test]
+    fn parses_three_column_chaizi() {
+        // 拆字库只有三列（汉字 / 字根 / `编码→简码`），没有 Unicode：
+        // 只按第一列汉字建索引，不参与编码反查。
+        let table = parse_wubi("的\t白勹丶\t rqyy→r\n了\t了乛亅\tbnh→b\n");
+        assert_eq!(table.entries, 2);
+        assert!(table.by_code.is_empty(), "3 列文件不应建编码索引");
+        assert_eq!(table.by_char[&'的'][0].code, "rqyy→r");
+        assert_eq!(table.by_char[&'的'][0].unicode, "", "缺 Unicode 列时应留空");
+    }
+
+    #[test]
+    fn three_column_lookup_by_hanzi_still_fills_codepoint() {
+        // 3 列码表按汉字查得到，Unicode 用字本身的码位兜底，不能空着。
+        let chaizi = temp_file("c26.txt", "的\t白勹丶\trqyy→r\n");
+        let mut cfg = Config::default();
+        // 只留一套码表，免得默认的另外几套读到项目里的真实数据干扰断言。
+        cfg.schemas.truncate(1);
+        cfg.schemas[0].spelling_path = chaizi.to_string_lossy().into_owned();
+        let engine = Engine::load(&cfg);
+
+        let rows = engine.search("的", 10);
+        assert_eq!(rows[0].glyph, "的");
+        assert_eq!(rows[0].codes[0], "rqyy→r");
+        assert_eq!(rows[0].unicode, "U+7684");
+
+        // 编码反查不应从 3 列码表命中。
+        assert!(engine.search("rqyy", 10).is_empty());
     }
 
     #[test]
@@ -485,6 +933,261 @@ mod tests {
         let _ = std::fs::remove_dir_all(pp.parent().unwrap());
     }
     #[test]
+    fn comment_table_reads_rime_dict_yaml() {
+        // 头部 `--- … ...` 要跳过，正文四列按 columns 声明取。
+        let yaml = "# 注释词库\n# encoding: utf-8\n---\nname: t\nversion: \"1\"\n\
+                    columns: [text, code, weight, comment]\n...\n\
+                    Apple\tapple\t700\tn.苹果\n\
+                    app\tapp\t600\t应用\n\
+                    AI agent\taa\t600\t\n\
+                    的\tde\t10\t助词\n";
+        let mut table = CommentTable::default();
+        parse_dict_yaml(yaml, &mut table);
+        assert_eq!(table.entries.len(), 4, "头部那些行不该被当成词条");
+        assert!(table.error.is_empty(), "{}", table.error);
+        assert_eq!(table.exact["Apple"], 0);
+        assert_eq!(table.entries[0].1, "n.苹果");
+        assert_eq!(table.entries[2].1, "", "释义为空也要收词条");
+        // 小写索引：apple 也能查到 Apple 那一条。
+        assert_eq!(table.lower["apple"], 0);
+        // 编码索引：pingguo 那套同理，这里用 apple。
+        assert_eq!(table.by_code["apple"], 0);
+    }
+
+    #[test]
+    fn columns_order_comes_from_header() {
+        // 列序换了也要按名取：comment 在前、text 在后。
+        let yaml = "---\ncolumns: [comment, code, text]\n...\n\
+                    苹果的英文\tapple\tApple\n";
+        let mut table = CommentTable::default();
+        parse_dict_yaml(yaml, &mut table);
+        assert!(table.error.is_empty(), "{}", table.error);
+        assert_eq!(table.entries[0].0, "Apple", "text 列才是词条名");
+        assert_eq!(table.entries[0].1, "苹果的英文", "comment 列才是释义");
+        assert_eq!(table.codes[0], "apple");
+    }
+
+    #[test]
+    fn missing_comment_column_rejects_whole_dict() {
+        // comment 列必须有：没有就整份作废，并在释义区说明原因。
+        let yaml = "---\ncolumns: [text, code, weight]\n...\nApple\tapple\t700\n";
+        let mut table = CommentTable::default();
+        parse_dict_yaml(yaml, &mut table);
+        assert!(table.entries.is_empty());
+        assert!(table.error.contains("comment"), "错误信息应点名 comment：{}", table.error);
+    }
+
+    #[test]
+    fn text_or_code_alone_is_enough() {
+        // text 与 code 任意一个都行：只有 text 的取 text，只有 code 的拿 code 当词条名。
+        let only_text = "---\ncolumns: [text, weight, comment]\n...\n苹果\t700\tn.apple\n";
+        let mut t1 = CommentTable::default();
+        parse_dict_yaml(only_text, &mut t1);
+        assert!(t1.error.is_empty(), "{}", t1.error);
+        assert_eq!(t1.entries[0], ("苹果".to_string(), "n.apple".to_string()));
+        assert!(t1.by_code.is_empty());
+
+        let only_code = "---\ncolumns: [code, comment]\n...\npingguo\t苹果\n";
+        let mut t2 = CommentTable::default();
+        parse_dict_yaml(only_code, &mut t2);
+        assert!(t2.error.is_empty(), "{}", t2.error);
+        assert_eq!(t2.entries[0], ("pingguo".to_string(), "苹果".to_string()));
+        assert_eq!(t2.by_code["pingguo"], 0);
+
+        // text / code 两个都没有：不合法。
+        let neither = "---\ncolumns: [weight, comment]\n...\n700\tx\n";
+        let mut t3 = CommentTable::default();
+        parse_dict_yaml(neither, &mut t3);
+        assert!(t3.error.contains("text"), "{}", t3.error);
+    }
+
+    #[test]
+    fn fuzzy_ranks_exact_prefix_contains_subsequence() {
+        use super::HitRank;
+        assert_eq!(HitRank::of("Apple", "apple"), Some(HitRank::Exact));
+        assert_eq!(HitRank::of("apple", "app"), Some(HitRank::Prefix));
+        assert_eq!(HitRank::of("apple", "ple"), Some(HitRank::Contains));
+        // 按顺序跳字出现：a…p…e
+        assert_eq!(HitRank::of("apple", "ape"), Some(HitRank::Subsequence));
+        // 顺序不对就不算命中。
+        assert_eq!(HitRank::of("apple", "epa"), None);
+        assert_eq!(HitRank::of("apple", ""), None);
+
+        // 三种模式各自的门槛。
+        use crate::config::MatchMode;
+        assert_eq!(HitRank::matches(MatchMode::Exact, "apple", "app"), None);
+        assert_eq!(HitRank::matches(MatchMode::Prefix, "apple", "app"), Some(HitRank::Prefix));
+        assert_eq!(HitRank::matches(MatchMode::Prefix, "apple", "ple"), None);
+        assert_eq!(
+            HitRank::matches(MatchMode::Fuzzy, "apple", "ape"),
+            Some(HitRank::Subsequence)
+        );
+    }
+
+    #[test]
+    fn fuzzy_results_sorted_by_quality() {
+        // 「模糊」下四条都能命中 app 相关词，但要按 精确 > 开头 > 包含 > 子序列 排。
+        let dict = temp_file(
+            "fz.dict.yaml",
+            "---\ncolumns: [text, comment]\n...\n\
+             app\t精确\n\
+             apple\t开头\n\
+             xappx\t包含\n\
+             a-p-p-x\t子序列\n",
+        );
+        let mut cfg = Config::default();
+        cfg.pinyin_path = temp_file("py_fz.txt", "U+5DE5: gōng\n").to_string_lossy().into_owned();
+        cfg.schemas.truncate(1);
+        cfg.schemas[0].spelling_path =
+            temp_file("w86_fz.txt", "工\t字根\taaaa\tU+5DE5\n").to_string_lossy().into_owned();
+        cfg.comments = vec![crate::config::CommentConfig {
+            key: "comment_fz".into(),
+            name: "测试词库".into(),
+            path: dict.to_string_lossy().into_owned(),
+            show: true,
+        }];
+        let mut engine = Engine::load(&cfg);
+        // 注释词库现在按需加载，测试里手动读一次。
+        engine.load_comments(&cfg);
+
+        let words: Vec<String> = engine
+            .dict_hits("app", 10, crate::config::MatchMode::Fuzzy)
+            .into_iter()
+            .map(|h| h.word)
+            .collect();
+        assert_eq!(words[0], "app", "精确的最前");
+        assert_eq!(words[1], "apple", "开头匹配第二");
+        assert_eq!(words[2], "xappx", "包含匹配第三");
+        assert_eq!(words[3], "a-p-p-x", "子序列最后");
+
+        // 换成「精确」模式就只剩 app 一条。
+        let exact = engine.dict_hits("app", 10, crate::config::MatchMode::Exact);
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].word, "app");
+
+        let _ = std::fs::remove_dir_all(dict.parent().unwrap());
+    }
+
+    #[test]
+    fn same_word_from_two_dicts_becomes_two_blocks() {
+        // 同一个词在两份词库里都有：合成一条，`froms` 里各占一块（界面会换行分块显示）。
+        let d1 = temp_file(
+            "d1.dict.yaml",
+            "---\ncolumns: [text, comment]\n...\n的\t助词，表示修饰关系\n",
+        );
+        let d2 = temp_file(
+            "d2.dict.yaml",
+            "---\ncolumns: [text, comment]\n...\n的\t定语的标志\n",
+        );
+        let mut cfg = Config::default();
+        cfg.pinyin_path = temp_file("py_two.txt", "U+5DE5: gōng\n").to_string_lossy().into_owned();
+        cfg.schemas.truncate(1);
+        cfg.schemas[0].spelling_path =
+            temp_file("w86_two.txt", "的\t字根\trqyy\tU+7684\n").to_string_lossy().into_owned();
+        cfg.comments = vec![
+            crate::config::CommentConfig {
+                key: "comment_a".into(),
+                name: "汉语字典".into(),
+                path: d1.to_string_lossy().into_owned(),
+                show: true,
+            },
+            crate::config::CommentConfig {
+                key: "comment_b".into(),
+                name: "词语词典".into(),
+                path: d2.to_string_lossy().into_owned(),
+                show: true,
+            },
+        ];
+        let mut engine = Engine::load(&cfg);
+        // 注释词库现在按需加载，测试里手动读一次。
+        engine.load_comments(&cfg);
+        let h = engine.dict_hits("的", 10, crate::config::MatchMode::Fuzzy);
+        assert_eq!(h.len(), 1, "同一个词只占一行");
+        assert_eq!(h[0].word, "的");
+        assert_eq!(h[0].froms.len(), 2, "两个词库各一块");
+        assert_eq!(h[0].froms[0].0, "汉语字典");
+        assert_eq!(h[0].froms[1].0, "词语词典");
+        assert_eq!(h[0].froms[1].1, "定语的标志");
+
+        let _ = std::fs::remove_dir_all(d1.parent().unwrap());
+    }
+
+    #[test]
+    fn header_without_leading_dashes_is_also_read() {
+        // 真实词库（汉语字典）就是这种写法：没有 `---`，直接 name / columns / `...`。
+        // 必须按 columns 读两列，别把释义错当成 code 列。
+        let yaml = "# 注释\nname: hanyu\ncolumns:\n  - text\n  - comment\n...\n\
+                    嗄\tá｜部首口·13画｜1.叹词\n阿\tā｜部首阝·7画\n";
+        let mut table = CommentTable::default();
+        parse_dict_yaml(yaml, &mut table);
+        assert!(table.error.is_empty(), "{}", table.error);
+        assert_eq!(table.entries.len(), 2);
+        assert_eq!(table.entries[0].0, "嗄");
+        assert_eq!(table.entries[0].1, "á｜部首口·13画｜1.叹词", "第二列是 comment");
+        assert!(table.codes.iter().all(|c| c.is_empty()), "没有 code 列就不该有编码");
+    }
+
+    #[test]
+    fn header_columns_may_be_a_block_list() {
+        // YAML 块写法：columns: 后面跟若干 `- name` 行。
+        let yaml = "---\nname: t\ncolumns:\n  - text\n  - code\n  - comment\n...\nApple\tapple\tn.苹果\n";
+        let mut table = CommentTable::default();
+        parse_dict_yaml(yaml, &mut table);
+        assert!(table.error.is_empty(), "{}", table.error);
+        assert_eq!(table.entries[0].1, "n.苹果");
+    }
+
+    #[test]
+    fn dict_hits_prefers_exact_then_prefix() {
+        let dict = temp_file(
+            "cmt.dict.yaml",
+            "---\nname: t\ncolumns: [text, code, weight, comment]\n...\n\
+             Apple\tapple\t700\tn.苹果\nApple Pie\tap\t500\tn.苹果派\n\
+             app\tapp\t600\t应用\n",
+        );
+        let wubi = temp_file("w86_cmt.txt", "工\t字根\taaaa\tU+5DE5\n");
+        let pinyin = temp_file("py_cmt.txt", "U+5DE5: gōng\n");
+        let mut cfg = Config::default();
+        cfg.pinyin_path = pinyin.to_string_lossy().into_owned();
+        cfg.schemas.truncate(1);
+        cfg.schemas[0].spelling_path = wubi.to_string_lossy().into_owned();
+        cfg.comments = vec![crate::config::CommentConfig {
+            key: "comment_en".into(),
+            name: "英文主词库".into(),
+            path: dict.to_string_lossy().into_owned(),
+            show: true,
+        }];
+        let mut engine = Engine::load(&cfg);
+        // 注释词库现在按需加载，测试里手动读一次。
+        engine.load_comments(&cfg);
+
+        // 整串命中排第一，其余同前缀的跟在后面。
+        let h = engine.dict_hits("apple", 5, crate::config::MatchMode::Fuzzy);
+        assert_eq!(h[0].word, "Apple");
+        assert_eq!(h[0].froms, [("英文主词库".to_string(), "n.苹果".to_string())]);
+        assert_eq!(h[0].code, "apple");
+        assert_eq!(h.len(), 2, "apple 也是 Apple Pie 的前缀");
+
+        // 大写输入命中同一条。
+        assert_eq!(engine.dict_hits("APPLE", 5, crate::config::MatchMode::Fuzzy)[0].word, "Apple");
+
+        // 编码反查：ap 是 Apple Pie 的编码。
+        assert_eq!(engine.dict_hits("ap", 1, crate::config::MatchMode::Fuzzy).len(), 1);
+
+        // 前缀兜底：app 命中 app / Apple / Apple Pie 三条。
+        assert_eq!(engine.dict_hits("app", 5, crate::config::MatchMode::Fuzzy).len(), 3);
+        assert_eq!(engine.dict_hits("app", 1, crate::config::MatchMode::Fuzzy).len(), 1, "limit 要生效");
+
+        // 汉字输入、以及 show=false 都不给内容。
+        assert!(engine.dict_hits("工", 5, crate::config::MatchMode::Fuzzy).is_empty());
+        cfg.comments[0].show = false;
+        let engine = Engine::load(&cfg);
+        assert!(engine.dict_hits("apple", 5, crate::config::MatchMode::Fuzzy).is_empty());
+
+        let _ = std::fs::remove_dir_all(dict.parent().unwrap());
+    }
+
+    #[test]
     fn plain_pinyin_never_yields_empty_for_known_letters() {
         // 码表里「欸」用的是越南语式加调写法，必须同样归一为 e。
         assert_eq!(plain_pinyin("ế"), "e");
@@ -522,3 +1225,5 @@ mod tests {
         assert!(by_toned.iter().all(|r| r.glyph == "欸" || r.glyph == "阿"));
     }
 }
+
+

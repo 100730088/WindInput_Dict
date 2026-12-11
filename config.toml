@@ -13,13 +13,28 @@ ui_font = 'msyh'
 # 汉字列：width 列宽（30~400），show 是否显示这一列。
 [hanzi]
 width = 60
+size = 18
 show = true
 
 # 拼音列：path 拼音码表，width 列宽（30~400），show 是否显示这一列。
 [pinyin]
 path = '\data\pinyin_map.txt'
 width = 80
+size = 12
 show = true
+
+# 注释模式：「关键字」列宽、「注释」列宽（0 = 按窗口自动吃满），
+# match 匹配方式：exact 精确 / prefix 开头 / fuzzy 模糊。
+[dict_ui]
+keyword_width = 100
+comment_width = 332
+keyword_size = 15
+comment_size = 15
+match = 'fuzzy'
+
+# 反查（字根模式）的匹配方式：exact 精确 / prefix 开头 / fuzzy 模糊。
+[roots]
+match = 'prefix'
 
 # 五笔86：column_name 表头列名，column_width 列宽（像素），
 # spelling_path 拆字码表，font_path / font_family 字根字体，show 是否显示这一列。
@@ -50,3 +65,10 @@ show = true
 spelling_path = '\data\06wb_spelling.txt'
 font_path = '\data\文楷字根.ttf'
 font_family = '文楷字根'
+
+# 英文主词库：name 释义区显示的词库名，dict_path Rime 词库（.dict.yaml），
+# show 是否显示这份词库的释义。想多加一套就复制一段改个表名。
+[comment_en]
+name = '英文主词库'
+dict_path = '\data\en_cn.dict.yaml'
+show = true

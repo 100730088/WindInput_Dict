@@ -15,8 +15,23 @@ pub const VIEW_ROWS_MAX: i32 = 10;
 /// 拼音列宽同范围（默认 80），所以下限/上限共用一组常量。
 pub const HANZI_WIDTH_DEFAULT: i32 = 56;
 pub const PINYIN_WIDTH_DEFAULT: i32 = 80;
+/// 汉字与拼音列的字号默认值（范围跟注释模式共用 10~28）。
+pub const HANZI_SIZE_DEFAULT: f32 = 19.0;
+pub const PINYIN_SIZE_DEFAULT: f32 = 14.0;
 pub const FRONT_WIDTH_MIN: i32 = 30;
 pub const FRONT_WIDTH_MAX: i32 = 400;
+
+/// 注释模式两列的默认宽度：「关键字」固定 104；「注释」写 0 表示按窗口自动吃满。
+pub const DICT_WORD_WIDTH_DEFAULT: i32 = 104;
+pub const DICT_TEXT_WIDTH_DEFAULT: i32 = 0;
+/// 关键字列允许的范围（比汉字/拼音列宽一档，因为词条可能折行）。
+pub const DICT_WORD_WIDTH_MIN: i32 = 60;
+pub const DICT_WORD_WIDTH_MAX: i32 = 400;
+/// 注释模式两列的字号默认值与范围（10~28，再大窗口就挤了）。
+pub const DICT_WORD_SIZE_DEFAULT: f32 = 15.0;
+pub const DICT_TEXT_SIZE_DEFAULT: f32 = 14.0;
+pub const DICT_FONT_SIZE_MIN: f32 = 10.0;
+pub const DICT_FONT_SIZE_MAX: f32 = 28.0;
 
 fn def_pinyin() -> String {
     r"X:\Program\WindInput\data\pinyin_map.txt".into()
@@ -129,6 +144,34 @@ impl SchemaConfig {
     }
 }
 
+/// 一套注释词库的配置（如 `[comment_en]`）。
+///
+/// 词库是 Rime 的 `.dict.yaml`（`columns: [text, code, weight, comment]`），
+/// 程序取前两列建索引（text 按原样、code 按小写），`comment` 列就是释义。
+/// 跟码表一样**可以配多个**：复制一段换个表名，主窗底部就多一块释义。
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommentConfig {
+    /// config.toml 里的表名（`[comment_en]` 里的 `comment_en`），保存时原样写回。
+    pub key: String,
+    /// 释义区左上角显示的词库名（如「英文主词库」）。
+    pub name: String,
+    /// 词库文件路径。
+    pub path: String,
+    /// 释义区里是否给这份词库留高（不显示就不占位置）。
+    pub show: bool,
+}
+
+impl CommentConfig {
+    pub fn from_key(key: &str) -> Self {
+        Self {
+            key: key.into(),
+            name: key.into(),
+            path: String::new(),
+            show: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     /// 主窗结果区显示几行（窗口高度按它算），默认 3。
@@ -139,6 +182,8 @@ pub struct Config {
     pub pinyin_path: String,
     /// 几套码表，顺序 = config.toml 里段落的先后顺序（默认三套，可加）。
     pub schemas: Vec<SchemaConfig>,
+    /// 几套注释词库，顺序 = config.toml 里段落的先后顺序（默认一套英文，可加）。
+    pub comments: Vec<CommentConfig>,
     /// 界面明暗：true = 深色。
     pub dark_mode: bool,
     /// 界面字体（`fonts::UI_FONTS` 里的 key，如 `msyh`）；空串 = 用默认字体。
@@ -151,6 +196,64 @@ pub struct Config {
     pub pinyin_width: i32,
     /// 是否显示拼音列。
     pub pinyin_show: bool,
+    /// 汉字列字号（像素），默认 19。
+    pub hanzi_size: f32,
+    /// 拼音列字号（像素），默认 14。
+    pub pinyin_size: f32,
+    /// 注释模式「关键字」列宽（像素），默认 104。
+    pub dict_word_width: i32,
+    /// 注释模式「注释」列宽（像素）；0 = 按窗口宽度自动吃满剩余。
+    pub dict_text_width: i32,
+    /// 注释模式「关键字」字号（像素），默认 15。
+    pub dict_word_size: f32,
+    /// 注释模式「注释」字号（像素），默认 14。
+    pub dict_text_size: f32,
+    /// 注释模式的匹配方式（`MatchMode`），默认模糊。
+    pub dict_match: MatchMode,
+    /// 字根模式的匹配方式（`MatchMode`），默认「开头」——原来就是精确 + 开头，
+    /// 精确排在开头前面，选「开头」保持老行为不变。
+    pub roots_match: MatchMode,
+}
+
+/// 查询的匹配方式（「注释路径 / 反查路径」两个设置窗里都能选）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MatchMode {
+    /// 只认完全相同的输入。
+    Exact,
+    /// 精确优先，其次以输入开头的（默认，等同老版行为）。
+    Prefix,
+    /// 模糊：精确 > 开头 > 包含 > 子序列（按顺序跳字出现）。
+    #[default]
+    Fuzzy,
+}
+
+impl MatchMode {
+    /// config.toml 里写的值 → 枚举；认不出就用默认。
+    pub fn parse(raw: &str) -> Self {
+        let v = raw.trim().trim_matches(['\'', '"']).to_ascii_lowercase();
+        match v.as_str() {
+            "exact" | "精确" => Self::Exact,
+            "prefix" | "开头" => Self::Prefix,
+            _ => Self::Fuzzy,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Prefix => "prefix",
+            Self::Fuzzy => "fuzzy",
+        }
+    }
+
+    /// 设置界面里显示的中文名。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Exact => "精确匹配",
+            Self::Prefix => "开头匹配",
+            Self::Fuzzy => "模糊匹配",
+        }
+    }
 }
 
 impl Default for Config {
@@ -165,12 +268,26 @@ impl Default for Config {
                 SchemaConfig::from_key("wubi98"),
                 SchemaConfig::from_key("wubi06"),
             ],
+            comments: vec![CommentConfig {
+                key: "comment_en".into(),
+                name: "英文主词库".into(),
+                path: r"\data\en_cn.dict.yaml".into(),
+                show: true,
+            }],
             dark_mode: true,
             ui_font: String::new(),
             hanzi_width: HANZI_WIDTH_DEFAULT,
             hanzi_show: true,
             pinyin_width: PINYIN_WIDTH_DEFAULT,
             pinyin_show: true,
+            hanzi_size: HANZI_SIZE_DEFAULT,
+            pinyin_size: PINYIN_SIZE_DEFAULT,
+            dict_word_width: DICT_WORD_WIDTH_DEFAULT,
+            dict_text_width: DICT_TEXT_WIDTH_DEFAULT,
+            dict_word_size: DICT_WORD_SIZE_DEFAULT,
+            dict_text_size: DICT_TEXT_SIZE_DEFAULT,
+            dict_match: MatchMode::Fuzzy,
+            roots_match: MatchMode::Prefix,
         }
     }
 }
@@ -248,6 +365,7 @@ impl Config {
 
         // 段落块：认得那五个键的才算一套码表。
         let mut schemas: Vec<SchemaConfig> = Vec::new();
+        let mut comments: Vec<CommentConfig> = Vec::new();
         for (name, lines) in blocks.iter().skip(1) {
             let Some(name) = name else { continue };
             // 全局键写在某个表里也照收（手改文件时很容易这么写）。
@@ -256,6 +374,56 @@ impl Config {
                     continue;
                 };
                 apply_global_key(&mut cfg, k.trim(), v.trim());
+            }
+            // `[dict_ui]` / `[roots]`：注释模式与反查模式各自的设置。
+            // 这两段必须先于 `apply_global_key` 处理——因为里面都有 `match` 键，
+            // 但一个属于注释、一个属于反查，不能用同一个全局键。
+            let is_dict_ui = name.eq_ignore_ascii_case("dict_ui") || name.eq_ignore_ascii_case("comment_ui");
+            let is_roots_cfg = name.eq_ignore_ascii_case("roots") || name.eq_ignore_ascii_case("lookup");
+            if is_dict_ui || is_roots_cfg {
+                for line in lines {
+                    let Some((k, v)) = line.split_once('=') else {
+                        continue;
+                    };
+                    let (key, raw) = (k.trim(), v.trim());
+                    match key {
+                        "match" => {
+                            if is_dict_ui {
+                                cfg.dict_match = MatchMode::parse(raw);
+                            } else {
+                                cfg.roots_match = MatchMode::parse(raw);
+                            }
+                        }
+                        "keyword_width" | "word_width" if is_dict_ui => {
+                            if let Some(w) = parse_dict_word_width(raw) {
+                                cfg.dict_word_width = w;
+                            }
+                        }
+                        "comment_width" | "text_width" if is_dict_ui => {
+                            let digits: String = raw.chars().filter(|c| *c != '_').collect();
+                            match digits.trim().parse::<i32>() {
+                                Ok(0) => cfg.dict_text_width = 0,
+                                Ok(w) if w > 0 => {
+                                    cfg.dict_text_width = w.clamp(FRONT_WIDTH_MIN, FRONT_WIDTH_MAX);
+                                }
+                                _ => {}
+                            }
+                        }
+                        // 字号：写成小数也可以（15 / 15.5 都认）。
+                        "keyword_size" | "word_size" if is_dict_ui => {
+                            if let Some(v) = parse_font_size(raw) {
+                                cfg.dict_word_size = v;
+                            }
+                        }
+                        "comment_size" | "text_size" if is_dict_ui => {
+                            if let Some(v) = parse_font_size(raw) {
+                                cfg.dict_text_size = v;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
             }
             // `[hanzi]` / `[pinyin]`：只有 width / show 两个键，单独解析，别按码表收成一列。
             let is_hanzi = name.eq_ignore_ascii_case("hanzi");
@@ -289,6 +457,16 @@ impl Config {
                                 cfg.pinyin_show = raw.starts_with("true");
                             }
                         }
+                        // 字号：汉字列 / 拼音列各自一份。
+                        "size" | "font_size" => {
+                            if let Some(v) = parse_font_size(raw) {
+                                if is_hanzi {
+                                    cfg.hanzi_size = v;
+                                } else {
+                                    cfg.pinyin_size = v;
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -299,6 +477,38 @@ impl Config {
                     .map(|(k, _)| SCHEMA_FIELDS.contains(&k.trim()))
                     .unwrap_or(false)
             });
+            // 注释词库：段里出现这两个键之一就按一份词库收，别误当码表
+            // （码表段里没有 `dict_path`，所以两者不会打架）。
+            let is_comment = lines.iter().any(|line| {
+                line.split_once('=')
+                    .map(|(k, _)| COMMENT_FIELDS.contains(&k.trim()))
+                    .unwrap_or(false)
+            });
+            if is_comment {
+                let mut cc = CommentConfig::from_key(name);
+                for line in lines {
+                    let Some((k, v)) = line.split_once('=') else {
+                        continue;
+                    };
+                    let (key, raw) = (k.trim(), v.trim());
+                    match key {
+                        "name" | "dict_name" => {
+                            if let Some(val) = unquote(raw) {
+                                cc.name = val;
+                            }
+                        }
+                        "dict_path" | "path" => {
+                            if let Some(val) = unquote(raw) {
+                                cc.path = val;
+                            }
+                        }
+                        "show" => cc.show = raw.starts_with("true"),
+                        _ => {}
+                    }
+                }
+                comments.push(cc);
+                continue;
+            }
             if !is_schema {
                 continue;
             }
@@ -345,6 +555,10 @@ impl Config {
         if !schemas.is_empty() {
             cfg.schemas = schemas;
         }
+        // 词库同理：写了 `[comment_*]` 段就按段来，一个都没写就留默认那套英文词库。
+        if !comments.is_empty() {
+            cfg.comments = comments;
+        }
         cfg
     }
 
@@ -390,6 +604,7 @@ impl Config {
         // 汉字列 / 拼音列各自一段：这两个不是码表，只是列宽与显示开关。
         text.push_str("\n# 汉字列：width 列宽（30~400），show 是否显示这一列。\n[hanzi]\n");
         text.push_str(&format!("width = {}\n", self.hanzi_width));
+        text.push_str(&format!("size = {}\n", fmt_num(self.hanzi_size)));
         text.push_str("show = ");
         text.push_str(if self.hanzi_show { "true" } else { "false" });
         text.push('\n');
@@ -398,9 +613,25 @@ impl Config {
         push_quoted(&mut text, &self.pinyin_path);
         text.push('\n');
         text.push_str(&format!("width = {}\n", self.pinyin_width));
+        text.push_str(&format!("size = {}\n", fmt_num(self.pinyin_size)));
         text.push_str("show = ");
         text.push_str(if self.pinyin_show { "true" } else { "false" });
         text.push('\n');
+
+        // 注释模式：两列宽度与匹配方式（对应「注释路径」设置窗最上面那几项）。
+        text.push_str(
+            "\n# 注释模式：「关键字」列宽、「注释」列宽（0 = 按窗口自动吃满），\n\
+             # match 匹配方式：exact 精确 / prefix 开头 / fuzzy 模糊。\n[dict_ui]\n",
+        );
+        text.push_str(&format!("keyword_width = {}\n", self.dict_word_width));
+        text.push_str(&format!("comment_width = {}\n", self.dict_text_width));
+        text.push_str(&format!("keyword_size = {}\n", fmt_num(self.dict_word_size)));
+        text.push_str(&format!("comment_size = {}\n", fmt_num(self.dict_text_size)));
+        text.push_str(&format!("match = '{}'\n", self.dict_match.as_str()));
+
+        // 字根模式（反查）的匹配方式，单独一段。
+        text.push_str("\n# 反查（字根模式）的匹配方式：exact 精确 / prefix 开头 / fuzzy 模糊。\n[roots]\n");
+        text.push_str(&format!("match = '{}'\n", self.roots_match.as_str()));
 
         for (i, sc) in self.schemas.iter().enumerate() {
             let key = section_key(sc, i);
@@ -426,6 +657,31 @@ impl Config {
             text.push('\n');
             text.push_str("font_family = ");
             push_quoted(&mut text, &sc.font_family);
+            text.push('\n');
+        }
+
+        // 注释词库段放在码表后面：主窗底部那几块释义就按这里的顺序排。
+        for (i, cc) in self.comments.iter().enumerate() {
+            let key = if cc.key.trim().is_empty() {
+                format!("comment{:02}", i + 1)
+            } else {
+                cc.key.clone()
+            };
+            text.push('\n');
+            text.push_str(&format!(
+                "# {}：name 释义区显示的词库名，dict_path Rime 词库（.dict.yaml），\n\
+                 # show 是否显示这份词库的释义。想多加一套就复制一段改个表名。\n",
+                cc.name
+            ));
+            text.push_str(&format!("[{key}]\n"));
+            text.push_str("name = ");
+            push_quoted(&mut text, &cc.name);
+            text.push('\n');
+            text.push_str("dict_path = ");
+            push_quoted(&mut text, &cc.path);
+            text.push('\n');
+            text.push_str("show = ");
+            text.push_str(if cc.show { "true" } else { "false" });
             text.push('\n');
         }
         text
@@ -457,6 +713,11 @@ impl Config {
         self.schemas.iter().map(|s| s.column_name.clone()).collect()
     }
 
+    /// 词库名（与 `comments` 一一对应）。
+    pub fn comment_names(&self) -> Vec<String> {
+        self.comments.iter().map(|c| c.name.clone()).collect()
+    }
+
     /// 列宽（已按上下限钳过，与 `schemas` 一一对应）。
     pub fn column_widths(&self) -> Vec<i32> {
         self.schemas
@@ -473,6 +734,10 @@ const SCHEMA_FIELDS: [&str; 5] = [    "column_name",
     "font_path",
     "font_family",
 ];
+
+/// 一套注释词库认的键：出现 `dict_path` / `dict_name` 就按词库收
+/// （`path` 也让认，但只在已判为词库的段里用，避免跟 `[pinyin]` 的 `path` 撞车）。
+const COMMENT_FIELDS: [&str; 2] = ["dict_path", "dict_name"];
 
 /// 写回时的表名：用户起的名字原样保留，空的按顺序补一个 `wubi04` 之类。
 fn section_key(sc: &SchemaConfig, index: usize) -> String {
@@ -551,9 +816,47 @@ fn apply_global_key(cfg: &mut Config, key: &str, raw: &str) -> bool {
             }
         }
         "pinyin_show" => cfg.pinyin_show = raw.starts_with("true"),
+        // 注释模式两列：0 表示「注释」按窗口宽度自动吃满。
+        "dict_word_width" | "keyword_width" => {
+            if let Some(w) = parse_dict_word_width(raw) {
+                cfg.dict_word_width = w;
+            }
+        }
+        "dict_text_width" | "comment_width" => {
+            let digits: String = raw.chars().filter(|c| *c != '_').collect();
+            match digits.trim().parse::<i32>() {
+                Ok(0) => cfg.dict_text_width = 0,
+                Ok(w) if w > 0 => {
+                    cfg.dict_text_width = w.clamp(FRONT_WIDTH_MIN, FRONT_WIDTH_MAX);
+                }
+                _ => {}
+            }
+        }
+        "dict_word_size" | "keyword_size" => {
+            if let Some(v) = parse_font_size(raw) {
+                cfg.dict_word_size = v;
+            }
+        }
+        "dict_text_size" | "comment_size" => {
+            if let Some(v) = parse_font_size(raw) {
+                cfg.dict_text_size = v;
+            }
+        }
+        "dict_match" => cfg.dict_match = MatchMode::parse(raw),
+        "roots_match" => cfg.roots_match = MatchMode::parse(raw),
         _ => return false,
     }
     true
+}
+
+/// 关键字列宽：范围比汉字/拼音列宽一档（60~400），写坏回落默认。
+fn parse_dict_word_width(raw: &str) -> Option<i32> {
+    let digits: String = raw.chars().filter(|c| *c != '_').collect();
+    let w: i32 = digits.trim().parse().ok()?;
+    if w <= 0 {
+        return None;
+    }
+    Some(w.clamp(DICT_WORD_WIDTH_MIN, DICT_WORD_WIDTH_MAX))
 }
 
 /// 汉字/拼音列宽：与码表列宽分开，下限 30（界面上也是这样），越界钳、写坏回落默认。
@@ -564,6 +867,24 @@ fn parse_front_width(raw: &str) -> Option<i32> {
         return None;
     }
     Some(w.clamp(FRONT_WIDTH_MIN, FRONT_WIDTH_MAX))
+}
+
+/// 字号：认 `15`、`15.5`、`'15'` 这几种写法，超范围就夹回 10~28。
+fn parse_font_size(raw: &str) -> Option<f32> {
+    let v: f32 = raw.trim().trim_matches(['\'', '"']).parse().ok()?;
+    if !v.is_finite() || v <= 0.0 {
+        return None;
+    }
+    Some(v.clamp(DICT_FONT_SIZE_MIN, DICT_FONT_SIZE_MAX))
+}
+
+/// 写回 toml 用：整数就不带小数点（`15` 而不是 `15.0`），小数保留一位。
+fn fmt_num(v: f32) -> String {
+    if (v - v.round()).abs() < 0.05 {
+        format!("{:.0}", v)
+    } else {
+        format!("{:.1}", v)
+    }
 }
 
 /// 解析 TOML 字符串值：支持字面量（单引号，`X:\a\b` 原样）与基本字符串（双引号，识别转义）。
@@ -870,11 +1191,16 @@ font_family = '字根06'
         c.hanzi_show = false;
         c.pinyin_width = 72;
         c.pinyin_show = false;
+        c.hanzi_size = 21.0;
+        c.pinyin_size = 16.5;
         let text = c.to_toml();
-        assert!(text.contains("[hanzi]\nwidth = 94\nshow = false"), "{text}");
+        assert!(
+            text.contains("[hanzi]\nwidth = 94\nsize = 21\nshow = false"),
+            "{text}"
+        );
         assert!(
             text.contains(&format!(
-                "[pinyin]\npath = '{}'\nwidth = 72\nshow = false",
+                "[pinyin]\npath = '{}'\nwidth = 72\nsize = 16.5\nshow = false",
                 c.pinyin_path
             )),
             "{text}"
@@ -884,6 +1210,8 @@ font_family = '字根06'
         assert_eq!(back.schemas.len(), 3);
         assert_eq!((back.hanzi_width, back.hanzi_show), (94, false));
         assert_eq!((back.pinyin_width, back.pinyin_show), (72, false));
+        // 字号也要能读回来（整数写成 21、小数写成 16.5）。
+        assert_eq!((back.hanzi_size, back.pinyin_size), (21.0, 16.5));
         assert_eq!(back.pinyin_path, c.pinyin_path);
         // 旧版扁平键仍能读，老配置不失效。
         let old = Config::parse(
@@ -922,6 +1250,50 @@ font_family = '字根06'
     }
 
     #[test]
+    fn comment_sections_are_not_schemas() {
+        // 词库段不能被当成码表收成一列，否则主窗右边会莫名多一列。
+        let text = format!(
+            "{NEW_FILE}\n# 词库\n[comment_en]\nname = '英文主词库'\n\
+             dict_path = '\\data\\en_cn.dict.yaml'\nshow = true\n"
+        );
+        let c = Config::parse(&text);
+        assert_eq!(c.schemas.len(), 3, "词库段不该变成码表列");
+        assert_eq!(c.comments.len(), 1);
+        assert_eq!(c.comments[0].key, "comment_en");
+        assert_eq!(c.comments[0].name, "英文主词库");
+        assert_eq!(c.comments[0].path, r"\data\en_cn.dict.yaml");
+        assert!(c.comments[0].show);
+
+        // 多套词库按出现顺序排。
+        let two = format!(
+            "{text}[comment_zh]\nname = '中文词库'\ndict_path = '\\data\\zh.dict.yaml'\nshow = false\n"
+        );
+        let c = Config::parse(&two);
+        assert_eq!(c.comment_names(), ["英文主词库", "中文词库"]);
+        assert!(!c.comments[1].show);
+    }
+
+    #[test]
+    fn no_comment_section_keeps_default_dictionary() {
+        // 老配置（一个 [comment_*] 段都没有）仍要有默认那套英文词库，不能变空。
+        let c = Config::parse(NEW_FILE);
+        assert_eq!(c.comments, Config::default().comments);
+    }
+
+    #[test]
+    fn writes_comment_sections_and_round_trips() {
+        let mut c = Config::default();
+        c.comments[0].name = "英文/主词库".into();
+        c.comments[0].show = false;
+        let text = c.to_toml();
+        assert!(text.contains("[comment_en]"), "{text}");
+        assert!(text.contains("dict_path = '\\data\\en_cn.dict.yaml'"), "{text}");
+        let back = Config::parse(&text);
+        assert_eq!(back.comments, c.comments);
+        assert_eq!(back.schemas, c.schemas, "词库段不能影响码表");
+    }
+
+    #[test]
     fn round_trips_through_text() {
         let mut c = Config::default();
         // 反斜杠 + 双引号（走单引号字面量）
@@ -932,6 +1304,8 @@ font_family = '字根06'
         c.schemas[2].font_family = "a\tb".into();
         c.schemas[0].column_name = "86 列".into();
         c.schemas[1].column_width = 88;
+        // 词库名里带单引号：也要能原样往返。
+        c.comments[0].name = "英文 it's".into();
         c.dark_mode = false;
         assert_eq!(Config::parse(&c.to_toml()), c);
     }

@@ -27,7 +27,16 @@ pub struct UiFont {
 pub const UI_FONTS: &[UiFont] = &[
     UiFont { key: "msyh", label: "微软雅黑", files: &["msyh.ttc", "msyh.ttf"] },
     UiFont { key: "deng", label: "等线", files: &["Deng.ttf"] },
-    UiFont { key: "simsun", label: "宋体", files: &["simsun.ttc", "simsun.ttf"] },
+    // 「宋体」优先用华文宋体（STSONG.TTF）：它按常规轮廓设计，egui 直接光栅化很清楚。
+    // 系统的 simsun.ttc 轮廓是配内嵌点阵（EBDT 位图）用的极细轮廓，而 egui 不走位图，
+    // 小字号下笔画会淡到几乎看不见（浅色主题里看着像「字变白了」）。
+    // 没有华文宋体就退仿宋，最后才退系统宋体。
+    UiFont {
+        key: "simsun",
+        label: "宋体",
+        files: &["STSONG.TTF", "simfang.ttf", "simsun.ttc", "simsun.ttf"],
+    },
+    UiFont { key: "fangsong", label: "仿宋", files: &["simfang.ttf"] },
     UiFont { key: "simhei", label: "黑体", files: &["simhei.ttf"] },
     UiFont { key: "simkai", label: "楷体", files: &["simkai.ttf"] },
     UiFont { key: "segoe", label: "Segoe UI", files: &["segoeui.ttf"] },
@@ -58,8 +67,17 @@ pub fn roots_family(name: &str) -> FontFamily {
     }
 }
 
-/// 从 Windows 字体目录里找第一个存在的文件。
+/// 从 Windows 字体目录里找第一个存在的文件（也接受绝对路径，方便指定自定义字体）。
 fn system_font(names: &[&str]) -> Option<Vec<u8>> {
+    // 绝对路径直接用。
+    for name in names {
+        let p = std::path::Path::new(name);
+        if p.is_absolute() {
+            if let Ok(bytes) = std::fs::read(p) {
+                return Some(bytes);
+            }
+        }
+    }
     let mut dirs = vec![std::path::PathBuf::from(r"C:\Windows\Fonts")];
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         dirs.push(std::path::Path::new(&local).join(r"Microsoft\Windows\Fonts"));
@@ -85,9 +103,9 @@ pub fn install(ctx: &Context, cfg: &Config, ui_font: &str) {
 
     // 界面字体：先按选中的找，找不到退回默认那套，别让中文整片变豆腐块。
     let font_key = format!("ui:{}", entry(ui_font).key);
-    if let Some(bytes) =
-        system_font(entry(ui_font).files).or_else(|| system_font(entry(DEFAULT_KEY).files))
-    {
+    let bytes =
+        system_font(entry(ui_font).files).or_else(|| system_font(entry(DEFAULT_KEY).files));
+    if let Some(bytes) = bytes {
         fd.font_data.insert(font_key.clone(), Arc::new(FontData::from_owned(bytes)));
         for fam in [FontFamily::Proportional, FontFamily::Monospace] {
             if let Some(list) = fd.families.get_mut(&fam) {
@@ -112,6 +130,32 @@ pub fn install(ctx: &Context, cfg: &Config, ui_font: &str) {
             FontFamily::Name(Arc::from(key.as_str())),
             vec![key, font_key.clone()],
         );
+    }
+
+    // 生僻字兜底：CJK 扩展区（U+20000 以上）的字，微软雅黑 / 宋体 / 黑体这些
+    // **一个都不含**，只有「宋体-扩展」系列有。两个文件覆盖的区**完全不重叠**，
+    // 必须都挂，少一个就有一大批字变成方块：
+    //
+    // - `simsunb.ttf`  宋体-扩展    21MB，ExtB/C/D/E/F 共 6 万字形（U+255D0 𥗐 在这里）
+    // - `SimsunExtG.ttf` 宋体-扩展G 3.5MB，ExtG/H 共 9 千字形
+    //
+    // 都挂在两族字体链的**最末尾**：常用字仍走界面字体，碰到扩展区才轮到它们。
+    for ext in ["simsunb.ttf", "SimSun-ExtB.ttf", "SimsunExtG.ttf", "SimSun-ExtG.ttf"] {
+        let Some(bytes) = system_font(&[ext]) else {
+            continue;
+        };
+        let key = format!("ui:ext:{ext}");
+        if fd.font_data.contains_key(&key) {
+            continue;
+        }
+        fd.font_data.insert(key.clone(), Arc::new(FontData::from_owned(bytes)));
+        for fam in [FontFamily::Proportional, FontFamily::Monospace] {
+            if let Some(list) = fd.families.get_mut(&fam) {
+                if !list.contains(&key) {
+                    list.push(key.clone());
+                }
+            }
+        }
     }
 
     ctx.set_fonts(fd);
