@@ -8,9 +8,10 @@
 view_rows_min = 1
 view_rows_max = 3
 dark_mode = true
+always_on_top = true
 ui_font = 'msyh'
 
-# 汉字列：width 列宽（30~400），show 是否显示这一列。
+# 汉字列：width 列宽（30~2000），show 是否显示这一列。
 [hanzi]
 width = 60
 size = 18

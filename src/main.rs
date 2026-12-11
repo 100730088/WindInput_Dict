@@ -585,6 +585,7 @@ fn main() -> eframe::Result<()> {
     let boot = parse_args(&args);
     let boot_mode = boot.mode;
     let boot_query = boot.query;
+    let boot_on_top = cfg.always_on_top;
     let want_size = if boot_mode == Mode::Dict {
         // 与 App::window_width 同一套算法：左右内边距 + 关键字列 + 注释列。
         let word_w = cfg
@@ -612,8 +613,12 @@ fn main() -> eframe::Result<()> {
             // 顶上那 1px 深色非客户区由 `win_edge` 接管 WM_NCCALCSIZE 去掉。
             .with_transparent(true)
             .with_resizable(false)
-            // 置顶按钮的初值：默认置顶。点击后用 WindowLevel 命令切换。
-            .with_window_level(WindowLevel::AlwaysOnTop)
+            // 置顶状态从配置读（`always_on_top`，默认开）：点图钉改它并立刻落盘。
+            .with_window_level(if cfg.always_on_top {
+                WindowLevel::AlwaysOnTop
+            } else {
+                WindowLevel::Normal
+            })
             .with_title("WindInput_Dict"),
         ..Default::default()
     };
@@ -678,7 +683,7 @@ fn main() -> eframe::Result<()> {
                 last_size: None,
                 placed: false,
                 menu_boost: false,
-                on_top: true,
+                on_top: boot_on_top,
                 mode: boot_mode,
                 dict_rows: Vec::new(),
             };
@@ -1182,7 +1187,8 @@ impl App {
         if configured <= 0 {
             DICT_TEXT_DEFAULT_W
         } else {
-            (configured as f32).clamp(config::FRONT_WIDTH_MIN as f32, config::FRONT_WIDTH_MAX as f32)
+            (configured as f32)
+                .clamp(config::FRONT_WIDTH_MIN as f32, config::DICT_TEXT_WIDTH_MAX as f32)
         }
     }
 
@@ -1726,6 +1732,9 @@ impl App {
 
         if resp.clicked() {
             self.on_top = !self.on_top;
+            self.raw.always_on_top = self.on_top;
+            // 立刻落盘：否则重启就忘了（跟深浅色一样处理）。
+            self.commit_on_top();
             ui.ctx()
                 .send_viewport_cmd(ViewportCommand::WindowLevel(if self.on_top {
                     WindowLevel::AlwaysOnTop
@@ -2231,6 +2240,17 @@ impl App {
         }
     }
 
+    /// 置顶状态变化时立刻写盘（跟 `commit_dark` 同一套路：
+    /// 以磁盘快照为底，只改这一个键，别把别的窗里「应用」还没保存的改动带下去）。
+    fn commit_on_top(&mut self) {
+        let mut disk = self.persisted.clone();
+        disk.always_on_top = self.on_top;
+        match std::fs::write(&self.cfg_path, disk.to_toml()) {
+            Ok(()) => self.persisted = disk,
+            Err(e) => self.ui_msg = format!("写 config.toml 失败：{e}"),
+        }
+    }
+
     /// 界面设置里的「应用」：界面字体与行数区间立即生效，并写回 config.toml。
     /// 把「界面设置」的草稿落到内存；`save` 为真时再写 config.toml。
     ///
@@ -2340,7 +2360,7 @@ impl App {
                         ui.label(RichText::new("列宽：").size(UI_SIZE).color(p.muted));
                         ui.add(
                             egui::DragValue::new(&mut self.path_draft.hanzi_width)
-                                .range(30..=400)
+                                .range(config::FRONT_WIDTH_MIN..=config::FRONT_WIDTH_MAX)
                                 .speed(0.4)
                                 .suffix(" px"),
                         );
@@ -2363,7 +2383,7 @@ impl App {
                         ui.label(RichText::new("列宽：").size(UI_SIZE).color(p.muted));
                         ui.add(
                             egui::DragValue::new(&mut self.path_draft.pinyin_width)
-                                .range(30..=400)
+                                .range(config::FRONT_WIDTH_MIN..=config::FRONT_WIDTH_MAX)
                                 .speed(0.4)
                                 .suffix(" px"),
                         );
@@ -2414,7 +2434,7 @@ impl App {
                                         ui.label(RichText::new("列宽：").size(UI_SIZE).color(p.muted));
                                         ui.add(
                                             egui::DragValue::new(&mut sd.width)
-                                                .range(30..=400)
+                                                .range(config::FRONT_WIDTH_MIN..=config::FRONT_WIDTH_MAX)
                                                 .speed(0.4)
                                                 .suffix(" px"),
                                         );
@@ -2677,7 +2697,7 @@ impl App {
                             );
                             ui.add(
                                 egui::DragValue::new(&mut self.dict_path_draft.comment_width)
-                                    .range(0..=config::FRONT_WIDTH_MAX)
+                                    .range(0..=config::DICT_TEXT_WIDTH_MAX)
                                     .speed(0.4)
                                     .suffix(" px"),
                             );
@@ -2878,7 +2898,7 @@ impl App {
         } else {
             self.dict_path_draft
                 .comment_width
-                .clamp(config::FRONT_WIDTH_MIN, config::FRONT_WIDTH_MAX)
+                .clamp(config::FRONT_WIDTH_MIN, config::DICT_TEXT_WIDTH_MAX)
         };
         raw.dict_word_size = self
             .dict_path_draft
@@ -3052,7 +3072,7 @@ impl App {
                             &[
                                 "按住标题栏空白处拖动，可以挪窗口。",
                                 "左上「≡」菜单：浅色 / 深色切换、界面设置、反查设置、注释设置、帮助。",
-                                "「图钉」：开关窗口置顶，默认是开；关掉后窗口会被别的程序盖住。",
+                                "「图钉」：开关窗口置顶，默认是开；关掉后窗口会被别的程序盖住。这个状态会记住，下次打开还是上次那样。",
                                 "右上「✕」或按 Esc 关闭程序；菜单展开时按 Esc 只收起菜单。",
                             ],
                         );

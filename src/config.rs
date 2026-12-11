@@ -19,14 +19,18 @@ pub const PINYIN_WIDTH_DEFAULT: i32 = 80;
 pub const HANZI_SIZE_DEFAULT: f32 = 19.0;
 pub const PINYIN_SIZE_DEFAULT: f32 = 14.0;
 pub const FRONT_WIDTH_MIN: i32 = 30;
-pub const FRONT_WIDTH_MAX: i32 = 400;
+/// 所有列宽的统一上限。原来卡在 400，长释义（注释列）和宽码表根本不够用；
+/// 放到 2000 基本等于「不限制」，同时仍挡住手滑写错的天文数字。
+pub const FRONT_WIDTH_MAX: i32 = 2000;
+/// 注释列宽的上限（与其它列一致；写 0 仍然是「按窗口自动吃满」）。
+pub const DICT_TEXT_WIDTH_MAX: i32 = FRONT_WIDTH_MAX;
 
 /// 注释模式两列的默认宽度：「关键字」固定 104；「注释」写 0 表示按窗口自动吃满。
 pub const DICT_WORD_WIDTH_DEFAULT: i32 = 104;
 pub const DICT_TEXT_WIDTH_DEFAULT: i32 = 0;
 /// 关键字列允许的范围（比汉字/拼音列宽一档，因为词条可能折行）。
 pub const DICT_WORD_WIDTH_MIN: i32 = 60;
-pub const DICT_WORD_WIDTH_MAX: i32 = 400;
+pub const DICT_WORD_WIDTH_MAX: i32 = FRONT_WIDTH_MAX;
 /// 注释模式两列的字号默认值与范围（10~28，再大窗口就挤了）。
 pub const DICT_WORD_SIZE_DEFAULT: f32 = 15.0;
 pub const DICT_TEXT_SIZE_DEFAULT: f32 = 14.0;
@@ -186,6 +190,8 @@ pub struct Config {
     pub comments: Vec<CommentConfig>,
     /// 界面明暗：true = 深色。
     pub dark_mode: bool,
+    /// 窗口是否置顶（标题栏图钉键的状态），默认开。
+    pub always_on_top: bool,
     /// 界面字体（`fonts::UI_FONTS` 里的 key，如 `msyh`）；空串 = 用默认字体。
     pub ui_font: String,
     /// 汉字列宽（像素），默认 56。
@@ -275,6 +281,7 @@ impl Default for Config {
                 show: true,
             }],
             dark_mode: true,
+            always_on_top: true,
             ui_font: String::new(),
             hanzi_width: HANZI_WIDTH_DEFAULT,
             hanzi_show: true,
@@ -307,7 +314,7 @@ impl Config {
 
     /// 解析配置文件文本（TOML 的扁平子集：`key = 值` 与 `[表名]` 两种行）。
     ///
-    /// - 文件顶部（第一个 `[表]` 之前）：`view_rows_min` / `view_rows_max`、`dark_mode`、
+    /// - 文件顶部（第一个 `[表]` 之前）：`view_rows_min` / `view_rows_max`、`dark_mode`、`always_on_top`、
     ///   `ui_font`，以及旧版的扁平键 `view_rows` / `pinyin_path` / `hanzi_width` / `pinyin_show`
     ///   等（老配置照旧能读）。
     /// - `[hanzi]` / `[pinyin]` 两段：`width`（列宽）+ `show`（是否显示），`[pinyin]` 还有
@@ -404,7 +411,7 @@ impl Config {
                             match digits.trim().parse::<i32>() {
                                 Ok(0) => cfg.dict_text_width = 0,
                                 Ok(w) if w > 0 => {
-                                    cfg.dict_text_width = w.clamp(FRONT_WIDTH_MIN, FRONT_WIDTH_MAX);
+                                    cfg.dict_text_width = w.clamp(FRONT_WIDTH_MIN, DICT_TEXT_WIDTH_MAX);
                                 }
                                 _ => {}
                             }
@@ -596,6 +603,8 @@ impl Config {
         }
         text.push_str("dark_mode = ");
         text.push_str(if self.dark_mode { "true" } else { "false" });
+        text.push_str("\nalways_on_top = ");
+        text.push_str(if self.always_on_top { "true" } else { "false" });
         text.push('\n');
         text.push_str("ui_font = ");
         push_quoted(&mut text, &self.ui_font);
@@ -779,6 +788,7 @@ fn parse_view_rows(raw: &str) -> Option<i32> {
 fn apply_global_key(cfg: &mut Config, key: &str, raw: &str) -> bool {
     match key {
         "dark_mode" => cfg.dark_mode = raw.starts_with("true"),
+        "always_on_top" => cfg.always_on_top = raw.starts_with("true"),
         "view_rows" => {
             if let Some(n) = parse_view_rows(raw) {
                 cfg.view_rows = n;
@@ -827,7 +837,7 @@ fn apply_global_key(cfg: &mut Config, key: &str, raw: &str) -> bool {
             match digits.trim().parse::<i32>() {
                 Ok(0) => cfg.dict_text_width = 0,
                 Ok(w) if w > 0 => {
-                    cfg.dict_text_width = w.clamp(FRONT_WIDTH_MIN, FRONT_WIDTH_MAX);
+                    cfg.dict_text_width = w.clamp(FRONT_WIDTH_MIN, DICT_TEXT_WIDTH_MAX);
                 }
                 _ => {}
             }
@@ -1021,7 +1031,7 @@ pub fn font_family_name(path: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::Config;
+    use super::{Config, DICT_TEXT_WIDTH_MAX, DICT_WORD_WIDTH_MAX, FRONT_WIDTH_MAX};
 
     /// 旧版扁平格式（由 `toml::to_string_pretty` 写出）：路径单引号、中文家族名双引号。
     const OLD_FILE: &str = r#"pinyin_path = 'X:\Program\WindInput\data\pinyin_map.txt'
@@ -1185,6 +1195,30 @@ font_family = '字根06'
     }
 
     #[test]
+    /// 置顶状态要能写进去、也能读回来；老配置没这个键就用默认值（开）。
+    #[test]
+    fn always_on_top_round_trips() {
+        let mut c = Config::default();
+        assert!(c.always_on_top, "默认应该是置顶");
+        c.always_on_top = false;
+        let text = c.to_toml();
+        assert!(text.contains("always_on_top = false"), "{text}");
+        assert!(!Config::parse(&text).always_on_top);
+        // 老配置里没有这个键 → 保持默认（开）。
+        assert!(Config::parse("dark_mode = false\n").always_on_top);
+    }
+
+    /// 列宽上限放到 2000：400 已经卡不住注释这种长释义了。
+    #[test]
+    fn wide_columns_are_not_clamped_at_400() {
+        assert!(FRONT_WIDTH_MAX >= 1200);
+        assert_eq!(DICT_WORD_WIDTH_MAX, FRONT_WIDTH_MAX);
+        assert_eq!(DICT_TEXT_WIDTH_MAX, FRONT_WIDTH_MAX);
+        // 写 1200 要能原样读回来。
+        let c = Config::parse("comment_width = 1200\n");
+        assert_eq!(c.dict_text_width, 1200);
+    }
+
     fn hanzi_and_pinyin_have_their_own_sections() {
         let mut c = Config::default();
         c.hanzi_width = 94;
