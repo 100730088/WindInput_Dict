@@ -82,6 +82,12 @@ const CODE_GAP: f32 = 3.0;
 const ROOTS_LIFT: f32 = -1.0;
 /// 菜单展开时至少留 3 行，否则 1 行的小窗装不下菜单（菜单要 ~130px 高）。
 const MENU_MIN_ROWS: i32 = 3;
+/// 菜单展开时的窗口高度下限（含标题栏）。
+///
+/// 菜单本体实测约 165 点高、从标题栏下面开始铺，所以整个窗口至少 ~200 点；
+/// 取 208 留一圈余量。**不能只靠「撑到 3 行」**：行高随字号走，字号调小或
+/// 注释模式只查到一条结果时，3 行也才 100 点出头，菜单照样会被窗口下沿裁掉。
+const MENU_MIN_H: f32 = 208.0;
 
 /// 注释模式（点放大镜切换）：只显示两列——「字符/编码」与「注释」。
 /// 行高不固定，按内容量出来（见 `measure_dict_rows`）。
@@ -117,7 +123,12 @@ const DICT_MAX_FROM: usize = 6;
 const START_Y_BIAS: f32 = 0.10;
 
 const UI_SETTINGS_W: f32 = 330.0;
-const UI_SETTINGS_H: f32 = 222.0;
+/// 设置窗摆放时至少离屏幕上沿这么远（不是坐标，是留边）。
+const DIALOG_EDGE: f32 = 32.0;
+/// 字体下拉列表最多显示多高（8 项刚好放完，再多也滚）。
+const FONT_POPUP_MAX_H: f32 = 214.0;
+/// 选「自定义」时多出来的那行字体路径（窗口和卡片一起长这么高）。
+const CUSTOM_FONT_ROW_H: f32 = 46.0;
 const PATH_W: f32 = 700.0;
 /// 「注释设置」窗：内容比「反查设置」少，窗口也小一些。
 const DICT_SET_W: f32 = 700.0;
@@ -535,6 +546,53 @@ fn centered_start(mon: egui::Vec2, want: egui::Vec2) -> egui::Pos2 {
     egui::pos2(x, y)
 }
 
+/// 界面设置窗「卡片」的高度：标题 + 上下内边距 + 字体行 + 分隔线 + 两行行数 + 底部按钮。
+/// 以前是写死的 222，改成一格一格加起来：以后动 `FIELD_H`、加一行，高度自己跟着走。
+fn ui_settings_card_h() -> f32 {
+    TITLE_H
+        + DIALOG_PAD * 2.0
+        + FIELD_H
+        + 12.0                  // 字体行与分隔线之间
+        + 13.0                  // 分隔线占的高度
+        + FIELD_H
+        + 10.0                  // 最小行数与最大行数之间
+        + FIELD_H
+        + 8.0                   // 最大行数与底部按钮之间
+        + FIELD_H               // 底部按钮那一行
+}
+
+/// 卡片里字体下拉框的下沿：列表从这里开始往下画。
+fn font_popup_top() -> f32 {
+    TITLE_H + DIALOG_PAD + FIELD_H + 12.0
+}
+
+/// 卡片之外还得再留多高：让整个下拉列表画得下。窗口比卡片高就高在这块**透明区**，
+/// 列表浮在上面，卡片本身不跟着拉长（不然卡片下半截一片空白）。
+/// 以前这个值写死 86，卡片高度一改列表就被裁掉几像素——现在按列表实际高度反推。
+fn font_popup_room() -> f32 {
+    (font_popup_top() + FONT_POPUP_MAX_H - ui_settings_card_h()).max(0.0)
+}
+
+/// 设置窗摆在哪：与主窗同心。设置窗比主窗大一圈，同心看着像从主窗展开，
+/// 也免得每次弹出来位置都不一样（之前没设位置，靠系统层叠，三个窗各飘各的）。
+/// 只保证顶边不贴屏幕上沿；主窗 rect 还没拿到时返回 None，交给系统默认。
+fn dialog_position(ctx: &egui::Context, size: egui::Vec2) -> Option<egui::Pos2> {
+    let rect = ctx.input(|i| {
+        let v = i.viewport();
+        v.inner_rect.or(v.outer_rect)
+    })?;
+    Some(dialog_pos_from(rect, size))
+}
+
+/// `dialog_position` 里纯算的那一半（方便测试）：两个窗中心对齐，
+/// 设置窗顶边不低于 `DIALOG_EDGE`——比主窗高得多的窗不会顶到屏幕上沿外面。
+fn dialog_pos_from(main: egui::Rect, size: egui::Vec2) -> egui::Pos2 {
+    egui::pos2(
+        main.center().x - size.x * 0.5,
+        (main.center().y - size.y * 0.5).max(DIALOG_EDGE),
+    )
+}
+
 /// 启动时拿主屏尺寸（换算成 egui point）。窗口创建时就要用，
 /// 等第一帧从 `viewport().monitor_size` 拿已经晚了——会先在左上角闪一下。
 #[cfg(windows)]
@@ -642,6 +700,7 @@ fn main() -> eframe::Result<()> {
                     let _ = tx.send(engine);
                 });
             }
+            let (font_draft0, font_custom0, font_path0) = split_ui_font(&ui_font);
             let path_draft = PathDraft::from(&raw, &cols);
             let persisted = raw.clone();
             let boot_dict_draft = DictPathDraft::from(&raw);
@@ -658,7 +717,9 @@ fn main() -> eframe::Result<()> {
                 max_rows: hi,
                 rows_draft: (lo, hi),
                 ui_font: ui_font.clone(),
-                font_draft: ui_font.clone(),
+                font_draft: font_draft0,
+                font_custom: font_custom0,
+                font_path: font_path0,
                 dark,
                 query: boot_query.clone(),
                 results: Vec::new(),
@@ -677,6 +738,11 @@ fn main() -> eframe::Result<()> {
                 dict_path_msg: String::new(),
                 dict_path_msg_ok: true,
                 show_help: false,
+                ui_pose_pending: false,
+                path_pose_pending: false,
+                dict_pose_pending: false,
+                help_pose_pending: false,
+                pending_show: None,
                 path_msg: String::new(),
                 path_msg_ok: true,
                 ui_msg: String::new(),
@@ -726,6 +792,8 @@ struct PathDraft {
     schemas: Vec<SchemaDraft>,
     /// 反查（字根模式）的匹配方式。
     match_mode: config::MatchMode,
+    /// 字根字体回退：字根列的字体链与汉字列一致（`[roots] fallback`）。
+    roots_fallback: bool,
 }
 
 impl PathDraft {
@@ -752,6 +820,7 @@ impl PathDraft {
                 })
                 .collect(),
             match_mode: cfg.roots_match,
+            roots_fallback: cfg.roots_fallback,
         }
     }
 }
@@ -818,7 +887,12 @@ struct App {
     rows_draft: (i32, i32),
     /// 界面正文字体（`fonts::UI_FONTS` 里的 key），点「应用」才换。
     ui_font: String,
+    /// 界面设置里的字体草稿：`font_custom` 为假时存预设 key，为真时改用 `font_path`。
     font_draft: String,
+    /// 字体下拉框是否选中了「自定义」（选中后下面多一行字体路径）。
+    font_custom: bool,
+    /// 自定义字体路径草稿。
+    font_path: String,
     dark: bool,
     query: String,
     results: Vec<ResultRow>,
@@ -844,6 +918,14 @@ struct App {
     dict_path_msg_ok: bool,
     /// 帮助窗（独立 viewport，只讲操作方法）。
     show_help: bool,
+    /// 设置窗的位置只在「刚打开那一帧」给一次；给过就置回 false，
+    /// 否则每帧重设位置，用户拖着拖着会被拽回去。
+    ui_pose_pending: bool,
+    path_pose_pending: bool,
+    dict_pose_pending: bool,
+    help_pose_pending: bool,
+    /// 哪个设置窗刚建好、还藏着等尺寸落定（下一帧显形）。
+    pending_show: Option<egui::ViewportId>,
     path_draft: PathDraft,
     path_msg: String,
     /// 提示是成功（accent 色）还是失败（danger 色）。
@@ -1269,12 +1351,22 @@ impl App {
 
     /// 按当前模式算窗口高度：两种模式行高不同，所有改窗口高度的地方都走这里。
     /// 窗口高度：字根模式按条数，注释模式按实测出来的一屏高度。
+    ///
+    /// 菜单展开时（`menu_boost`）再套一层下限：字根模式原本靠 `rows()` 撑到 3 行，
+    /// 注释模式的高度根本不看 `rows`（只按实测行高算），结果只有一两条时窗口才
+    /// 98 点高，菜单（≈165 点）直接被窗口下沿裁掉。行高又会随字号变，光靠「3 行」
+    /// 不可靠，所以两种模式统一取 `MENU_MIN_H` 兜底。
     fn window_height_for(&self, rows: i32) -> f32 {
-        if self.mode == Mode::Dict {
+        let h = if self.mode == Mode::Dict {
             TITLE_H + HEAD_H + self.dict_viewport_h() + LINE_H
         } else {
             window_height(rows, self.pitch_rows())
+        };
+        if self.menu_boost {
+            return h.max(MENU_MIN_H)
+                .max(window_height(MENU_MIN_ROWS, self.pitch_rows()));
         }
+        h
     }
 
     /// 启动摆位兜底：窗口在 `main()` 里已按 Win32 算好的位置创建（见 `with_position`），
@@ -1521,25 +1613,32 @@ impl App {
             ui.separator();
             if menu_item(ui, "▤", "界面设置", self.dark).clicked() {
                 self.rows_draft = (self.min_rows, self.max_rows);
-                self.font_draft = self.ui_font.clone();
+                let (d, c, p) = split_ui_font(&self.ui_font);
+                self.font_draft = d;
+                self.font_custom = c;
+                self.font_path = p;
                 self.show_ui_settings = true;
+                self.ui_pose_pending = true;
                 ui.close();
             }
             if menu_item(ui, "⚙", "反查设置", self.dark).clicked() {
                 self.path_draft = PathDraft::from(&self.raw, &self.cols);
                 self.path_msg.clear();
                 self.show_path_settings = true;
+                self.path_pose_pending = true;
                 ui.close();
             }
             if menu_item(ui, "📖", "注释设置", self.dark).clicked() {
                 self.dict_path_draft = DictPathDraft::from(&self.raw);
                 self.dict_path_msg.clear();
                 self.show_dict_settings = true;
+                self.dict_pose_pending = true;
                 ui.close();
             }
             ui.separator();
             if menu_item(ui, "❓", "帮助", self.dark).clicked() {
                 self.show_help = true;
+                self.help_pose_pending = true;
                 ui.close();
             }
         });
@@ -2095,25 +2194,65 @@ impl App {
             return;
         }
         let c = ctx.clone();
+        // 窗口比卡片高：多出来的那截是透明区，专门给字体下拉列表浮着用。
+        let want = vec2(
+            UI_SETTINGS_W,
+            ui_settings_card_h()
+                + font_popup_room()
+                + if self.font_custom { CUSTOM_FONT_ROW_H } else { 0.0 },
+        );
+        let vid = egui::ViewportId::from_hash_of("ui_settings");
+        // 新窗被创建时 winit 先给一个系统默认尺寸（本机实测 1440x857），我们请求的
+        // 尺寸下一帧才生效——中间那几十毫秒会闪出一个大窗。所以第一帧建成**隐藏**的，
+        // 等尺寸落定了下一帧再显形（下面 show_now 那段）。
+        let show_now = self.pending_show == Some(vid);
+        if show_now {
+            self.pending_show = None;
+        }
+        if self.ui_pose_pending || show_now {
+            // 建窗和显形这两帧别等事件，否则窗口要等到下次鼠标动才画出来。
+            c.request_repaint();
+        }
+        let mut vb = egui::ViewportBuilder::default()
+            .with_title("界面设置")
+            .with_visible(!self.ui_pose_pending)
+            .with_inner_size([want.x, want.y])
+            .with_decorations(false)
+            .with_transparent(true)
+            // 跟着主窗走：主窗置顶时设置窗也置顶，否则会被主窗压在下面。
+            .with_window_level(if self.on_top {
+                WindowLevel::AlwaysOnTop
+            } else {
+                WindowLevel::Normal
+            })
+            .with_resizable(false);
+        // 位置只在刚打开那一帧给一次，之后让用户自己拖。
+        if self.ui_pose_pending || show_now {
+            if let Some(p) = dialog_position(ctx, want) {
+                vb = vb.with_position(p);
+            }
+        }
         let close = c.show_viewport_immediate(
-            egui::ViewportId::from_hash_of("ui_settings"),
-            egui::ViewportBuilder::default()
-                .with_title("界面设置")
-                .with_inner_size([UI_SETTINGS_W, UI_SETTINGS_H])
-                .with_decorations(false)
-                .with_transparent(true)
-                // 跟着主窗走：主窗置顶时设置窗也置顶，否则会被主窗压在下面。
-                .with_window_level(if self.on_top {
-                    WindowLevel::AlwaysOnTop
-                } else {
-                    WindowLevel::Normal
-                })
-                .with_resizable(false),
+            vid,
+            vb,
             |ui, _class| {
+                if self.ui_pose_pending {
+                    self.ui_pose_pending = false;
+                    // 这一帧建的是隐藏窗，等尺寸落定再显形。
+                    self.pending_show = Some(vid);
+                }
                 #[cfg(windows)]
                 win_edge::fix_top_edge(win_edge::Win::UiSettings);
                 let p = pal(self.dark);
-                let (body, closed) = dialog_shell(ui, self.dark, "界面设置");
+                // 卡片永远按固定尺寸铺，窗口加高的部分留白给下拉列表。
+                let card = egui::Rect::from_min_size(
+                    ui.max_rect().min,
+                    vec2(
+                        UI_SETTINGS_W,
+                        ui_settings_card_h() + if self.font_custom { CUSTOM_FONT_ROW_H } else { 0.0 },
+                    ),
+                );
+                let (body, closed) = dialog_shell_in(ui, self.dark, "界面设置", card);
                 let mut close = closed;
                 ui.spacing_mut().interact_size.y = FIELD_H;
 
@@ -2137,20 +2276,88 @@ impl App {
                 let mut cui = ui.new_child(
                     UiBuilder::new().max_rect(combo_rect).layout(Layout::left_to_right(Align::Center)),
                 );
-                let cur = fonts::label_of(&self.font_draft);
+                // 界面字体：下拉框列出系统里确实存在的几套中文字体，末项是「自定义」。
+                let cur = if self.font_custom {
+                    "自定义".to_owned()
+                } else {
+                    fonts::label_of(&self.font_draft)
+                };
                 egui::ComboBox::from_id_salt("ui_font")
                     .width(combo_w - 4.0)
+                    .height(FONT_POPUP_MAX_H)
                     .selected_text(RichText::new(cur).size(UI_SIZE))
                     .show_ui(&mut cui, |ui| {
-                        for f in fonts::UI_FONTS {
-                            ui.selectable_value(
-                                &mut self.font_draft,
-                                f.key.to_owned(),
-                                RichText::new(f.label).size(UI_SIZE),
-                            );
+                        // 「自定义」放第一项：列表一展开就看得见，不用先滚一段。
+                        if ui
+                            .selectable_label(self.font_custom, RichText::new("自定义").size(UI_SIZE))
+                            .clicked()
+                        {
+                            self.font_custom = true;
+                            ui.close();
                         }
+                        ui.separator();
+                        for f in fonts::UI_FONTS {
+                            let picked = !self.font_custom && self.font_draft == f.key;
+                            if ui
+                                .selectable_label(picked, RichText::new(f.label).size(UI_SIZE))
+                                .clicked()
+                            {
+                                self.font_draft = f.key.to_owned();
+                                self.font_custom = false;
+                                ui.close();
+                            }
+                        }
+                        // 列表比窗口高，能滚：滚动条常驻，别让人以为后面没东西了。
+                        ui.style_mut().spacing.scroll.bar_width = 5.0;
+                        ui.style_mut().spacing.scroll.floating = false;
                     });
                 y += row_h + 12.0;
+
+                // 选「自定义」才多这一行，就贴在下拉框下面。
+                if self.font_custom {
+                    ui.painter().text(
+                        pos2(left, y + row_h * 0.5),
+                        Align2::LEFT_CENTER,
+                        "字体路径：",
+                        label.clone(),
+                        p.muted,
+                    );
+                    let field_w = (right - left - FIELD_LABEL_W - BROWSE_W - 14.0).max(60.0);
+                    let edit_rect =
+                        egui::Rect::from_min_size(pos2(left + FIELD_LABEL_W, y), vec2(field_w, row_h));
+                    let mut eui = ui.new_child(
+                        UiBuilder::new()
+                            .max_rect(edit_rect)
+                            .layout(Layout::left_to_right(Align::Center)),
+                    );
+                    // 框就这么宽，长路径显示不全，悬停给完整的一串。
+                    eui.add_sized(
+                        vec2(field_w, row_h),
+                        TextEdit::singleline(&mut self.font_path)
+                            .font(FontId::proportional(UI_SIZE))
+                            .hint_text("字体文件路径")
+                            .margin(vec2(6.0, 4.0)),
+                    )
+                    .on_hover_text(&self.font_path);
+                    let btn_rect = egui::Rect::from_min_size(
+                        pos2(left + FIELD_LABEL_W + field_w + 6.0, y),
+                        vec2(BROWSE_W, row_h),
+                    );
+                    let mut bui = ui.new_child(
+                        UiBuilder::new()
+                            .max_rect(btn_rect)
+                            .layout(Layout::left_to_right(Align::Center)),
+                    );
+                    if bui
+                        .add_sized(vec2(BROWSE_W, row_h), egui::Button::new("浏览…"))
+                        .clicked()
+                    {
+                        if let Some(path) = pick_font_file(&self.font_path) {
+                            self.font_path = path;
+                        }
+                    }
+                    y += row_h + 10.0;
+                }
 
                 ui.painter()
                     .hline(egui::Rangef::new(left, right), y, Stroke::new(1.0, p.divider));
@@ -2221,8 +2428,12 @@ impl App {
                 close
             },
         );
+        if show_now {
+            c.send_viewport_cmd_to(vid, ViewportCommand::Visible(true));
+        }
         if close {
             self.show_ui_settings = false;
+            self.pending_show = None;
         }
     }
 
@@ -2261,7 +2472,11 @@ impl App {
         let hi = self.rows_draft.1.clamp(lo, 10);
         self.min_rows = lo;
         self.max_rows = hi;
-        self.ui_font = self.font_draft.clone();
+        self.ui_font = if self.font_custom {
+            self.font_path.trim().to_owned()
+        } else {
+            self.font_draft.clone()
+        };
         self.scroll = 0.0;
         self.raw.view_rows = hi;
         self.raw.view_rows_min = Some(lo);
@@ -2286,6 +2501,14 @@ impl App {
             self.ui_msg.clear();
         }
         fonts::install(ctx, &self.cfg, &self.ui_font);
+        // 自定义字体路径敲错 / 没选时给句话，不然用户以为已经换上了（写盘失败的消息优先）。
+        if self.ui_msg.is_empty() {
+            if self.font_custom && self.ui_font.is_empty() {
+                self.ui_msg = "自定义字体还没选文件，用的是默认字体".to_owned();
+            } else if let Some(warn) = fonts::check(&self.ui_font) {
+                self.ui_msg = warn;
+            }
+        }
         self.last_size = None;
         self.sync_window_size(ctx);
     }
@@ -2296,22 +2519,48 @@ impl App {
             return;
         }
         let c = ctx.clone();
+        let want = vec2(PATH_W, self.path_settings_height());
+        let vid = egui::ViewportId::from_hash_of("path_settings");
+        // 新窗被创建时 winit 先给一个系统默认尺寸（本机实测 1440x857），我们请求的
+        // 尺寸下一帧才生效——中间那几十毫秒会闪出一个大窗。所以第一帧建成**隐藏**的，
+        // 等尺寸落定了下一帧再显形（下面 show_now 那段）。
+        let show_now = self.pending_show == Some(vid);
+        if show_now {
+            self.pending_show = None;
+        }
+        if self.path_pose_pending || show_now {
+            // 建窗和显形这两帧别等事件，否则窗口要等到下次鼠标动才画出来。
+            c.request_repaint();
+        }
+        let mut vb = egui::ViewportBuilder::default()
+            .with_title("反查设置")
+            .with_visible(!self.path_pose_pending)
+            .with_inner_size([want.x, want.y])
+            .with_decorations(false)
+            .with_transparent(true)
+            // 同界面设置：跟随主窗的置顶状态。
+            .with_window_level(if self.on_top {
+                WindowLevel::AlwaysOnTop
+            } else {
+                WindowLevel::Normal
+            })
+            .with_resizable(false);
+        // 位置只在刚打开那一帧给一次，之后让用户自己拖。
+        if self.path_pose_pending || show_now {
+            if let Some(p) = dialog_position(ctx, want) {
+                vb = vb.with_position(p);
+            }
+        }
         let close = c.show_viewport_immediate(
-            egui::ViewportId::from_hash_of("path_settings"),
-            egui::ViewportBuilder::default()
-                .with_title("反查设置")
-                .with_inner_size([PATH_W, self.path_settings_height()])
-                .with_decorations(false)
-                .with_transparent(true)
-                // 同界面设置：跟随主窗的置顶状态。
-                .with_window_level(if self.on_top {
-                    WindowLevel::AlwaysOnTop
-                } else {
-                    WindowLevel::Normal
-                })
-                .with_resizable(false),
+            vid,
+            vb,
             |ui, _class| {
                 let p = pal(self.dark);
+                if self.path_pose_pending {
+                    self.path_pose_pending = false;
+                    // 这一帧建的是隐藏窗，等尺寸落定再显形。
+                    self.pending_show = Some(vid);
+                }
                 #[cfg(windows)]
                 win_edge::fix_top_edge(win_edge::Win::PathSettings);
                 let (body, closed) = dialog_shell(ui, self.dark, "反查设置");
@@ -2486,6 +2735,7 @@ impl App {
                             r"路径可以写相对程序目录：\data\pinyin_map.txt 就是程序目录下 data\pinyin_map.txt，正反斜杠都认。",
                             "想多加一套码表：在 config.toml 里复制一段 [wubiXX] 改好五个键，重启后列表就多一列。",
                             "注释词库在菜单的「注释设置」里设置。",
+                            "字根列里有字显示成方块时，勾底栏的「字根字体回退」：字根字体没有的字就按汉字列那套兜底显示。",
                         ] {
                             // 显式 wrap：ScrollArea 里 label 默认按内容宽度排，长句会顶出右边界。
                             ui.add(
@@ -2524,6 +2774,13 @@ impl App {
                         show: true,
                     });
                 }
+                // 字根字体回退：勾上后字根列的字体链与汉字列一致（界面字体 + 扩展区兜底）。
+                check_box(
+                    &mut f,
+                    &mut self.path_draft.roots_fallback,
+                    "字根字体回退",
+                    self.dark,
+                );
                 // 右侧按钮靠右：再开一个右对齐的层。
                 let right = egui::Rect::from_min_max(
                     pos2(body.left() + 140.0, body.bottom() - foot_h),
@@ -2561,8 +2818,12 @@ impl App {
                 close
             },
         );
+        if show_now {
+            c.send_viewport_cmd_to(vid, ViewportCommand::Visible(true));
+        }
         if close {
             self.show_path_settings = false;
+            self.pending_show = None;
         }
     }
 
@@ -2599,22 +2860,48 @@ impl App {
             return;
         }
         let c = ctx.clone();
+        let want = vec2(DICT_SET_W, self.dict_settings_height());
+        let vid = egui::ViewportId::from_hash_of("dict_settings");
+        // 新窗被创建时 winit 先给一个系统默认尺寸（本机实测 1440x857），我们请求的
+        // 尺寸下一帧才生效——中间那几十毫秒会闪出一个大窗。所以第一帧建成**隐藏**的，
+        // 等尺寸落定了下一帧再显形（下面 show_now 那段）。
+        let show_now = self.pending_show == Some(vid);
+        if show_now {
+            self.pending_show = None;
+        }
+        if self.dict_pose_pending || show_now {
+            // 建窗和显形这两帧别等事件，否则窗口要等到下次鼠标动才画出来。
+            c.request_repaint();
+        }
+        let mut vb = egui::ViewportBuilder::default()
+            .with_title("注释设置")
+            .with_visible(!self.dict_pose_pending)
+            .with_inner_size([want.x, want.y])
+            .with_decorations(false)
+            .with_transparent(true)
+            // 同另外两个窗：跟随主窗的置顶状态。
+            .with_window_level(if self.on_top {
+                WindowLevel::AlwaysOnTop
+            } else {
+                WindowLevel::Normal
+            })
+            .with_resizable(false);
+        // 位置只在刚打开那一帧给一次，之后让用户自己拖。
+        if self.dict_pose_pending || show_now {
+            if let Some(p) = dialog_position(ctx, want) {
+                vb = vb.with_position(p);
+            }
+        }
         let close = c.show_viewport_immediate(
-            egui::ViewportId::from_hash_of("dict_settings"),
-            egui::ViewportBuilder::default()
-                .with_title("注释设置")
-                .with_inner_size([DICT_SET_W, self.dict_settings_height()])
-                .with_decorations(false)
-                .with_transparent(true)
-                // 同另外两个窗：跟随主窗的置顶状态。
-                .with_window_level(if self.on_top {
-                    WindowLevel::AlwaysOnTop
-                } else {
-                    WindowLevel::Normal
-                })
-                .with_resizable(false),
+            vid,
+            vb,
             |ui, _class| {
                 let p = pal(self.dark);
+                if self.dict_pose_pending {
+                    self.dict_pose_pending = false;
+                    // 这一帧建的是隐藏窗，等尺寸落定再显形。
+                    self.pending_show = Some(vid);
+                }
                 #[cfg(windows)]
                 win_edge::fix_top_edge(win_edge::Win::DictSettings);
                 let (body, closed) = dialog_shell(ui, self.dark, "注释设置");
@@ -2881,8 +3168,12 @@ impl App {
                 close
             },
         );
+        if show_now {
+            c.send_viewport_cmd_to(vid, ViewportCommand::Visible(true));
+        }
         if close {
             self.show_dict_settings = false;
+            self.pending_show = None;
         }
     }
 
@@ -2983,21 +3274,47 @@ impl App {
             return;
         }
         let c = ctx.clone();
+        let want = vec2(HELP_W, HELP_H);
+        let vid = egui::ViewportId::from_hash_of("help");
+        // 新窗被创建时 winit 先给一个系统默认尺寸（本机实测 1440x857），我们请求的
+        // 尺寸下一帧才生效——中间那几十毫秒会闪出一个大窗。所以第一帧建成**隐藏**的，
+        // 等尺寸落定了下一帧再显形（下面 show_now 那段）。
+        let show_now = self.pending_show == Some(vid);
+        if show_now {
+            self.pending_show = None;
+        }
+        if self.help_pose_pending || show_now {
+            // 建窗和显形这两帧别等事件，否则窗口要等到下次鼠标动才画出来。
+            c.request_repaint();
+        }
+        let mut vb = egui::ViewportBuilder::default()
+            .with_title("帮助")
+            .with_visible(!self.help_pose_pending)
+            .with_inner_size([want.x, want.y])
+            .with_decorations(false)
+            .with_transparent(true)
+            // 同另外两个窗：跟随主窗的置顶状态。
+            .with_window_level(if self.on_top {
+                WindowLevel::AlwaysOnTop
+            } else {
+                WindowLevel::Normal
+            })
+            .with_resizable(false);
+        // 位置只在刚打开那一帧给一次，之后让用户自己拖。
+        if self.help_pose_pending || show_now {
+            if let Some(p) = dialog_position(ctx, want) {
+                vb = vb.with_position(p);
+            }
+        }
         let close = c.show_viewport_immediate(
-            egui::ViewportId::from_hash_of("help"),
-            egui::ViewportBuilder::default()
-                .with_title("帮助")
-                .with_inner_size([HELP_W, HELP_H])
-                .with_decorations(false)
-                .with_transparent(true)
-                // 同另外两个窗：跟随主窗的置顶状态。
-                .with_window_level(if self.on_top {
-                    WindowLevel::AlwaysOnTop
-                } else {
-                    WindowLevel::Normal
-                })
-                .with_resizable(false),
+            vid,
+            vb,
             |ui, _class| {
+                if self.help_pose_pending {
+                    self.help_pose_pending = false;
+                    // 这一帧建的是隐藏窗，等尺寸落定再显形。
+                    self.pending_show = Some(vid);
+                }
                 #[cfg(windows)]
                 win_edge::fix_top_edge(win_edge::Win::Help);
                 let (body, closed) = dialog_shell(ui, self.dark, "帮助");
@@ -3081,8 +3398,9 @@ impl App {
                             self.dark,
                             "七、设置",
                             &[
-                                "界面设置：换界面字体、定最小 / 最大行数。",
+                                "界面设置：换界面字体（下拉框第一项「自定义」下可以选字体文件）、定最小 / 最大行数。",
                                 "反查设置：匹配方式、汉字字号/列宽、拼音字号/列宽，每套码表的列名 / 列宽 / 字根文件 / 字根字体。「＋ 添加字根」加一套，「删除」去掉一套。",
+                                "反查设置底栏的「字根字体回退」：勾上后字根列跟汉字列走同一条字体回退，字根字体里没有的字也能兜底显示。",
                                 "注释设置：匹配方式、关键字字号/列宽、注释字号/列宽，以及每份注释词库的词库名 / 路径 / 显示。「＋ 添加词库」加一份，「删除」去掉一份。",
                                 "「应用」只让这次运行生效，「保存并重载」才写进配置文件。",
                                 "关掉某一列，主窗会跟着变窄；改字根字体要重启程序才生效。",
@@ -3132,8 +3450,12 @@ impl App {
                 closed || esc
             },
         );
+        if show_now {
+            c.send_viewport_cmd_to(vid, ViewportCommand::Visible(true));
+        }
         if close {
             self.show_help = false;
+            self.pending_show = None;
         }
     }
 
@@ -3206,6 +3528,7 @@ impl App {
         raw.schemas = schemas;
         // 反查的匹配方式（注释词库的设置挪到「注释设置」窗了）。
         raw.roots_match = self.path_draft.match_mode;
+        raw.roots_fallback = self.path_draft.roots_fallback;
         raw.ensure_font_families();
         if save {
             std::fs::write(&self.cfg_path, raw.to_toml())
@@ -3231,8 +3554,18 @@ impl App {
 /// 小窗骨架：透明窗里铺一张圆角卡片（细边）+ 自绘标题条（左标题、右 ✕，整条可拖动），
 /// 返回正文区与是否点了关闭。
 fn dialog_shell(ui: &mut egui::Ui, dark: bool, title: &str) -> (egui::Rect, bool) {
+    dialog_shell_in(ui, dark, title, ui.max_rect())
+}
+
+/// 同上，但卡片画在给定的矩形里（不一定是整个窗口）。
+/// 「界面设置」下拉框展开时窗口要临时加高，卡片仍按原尺寸铺，多出来的那截透明留给列表。
+fn dialog_shell_in(
+    ui: &mut egui::Ui,
+    dark: bool,
+    title: &str,
+    full: egui::Rect,
+) -> (egui::Rect, bool) {
     let p = pal(dark);
-    let full = ui.max_rect();
     let painter = ui.painter().clone();
     painter.rect_filled(full, CornerRadius::same(DIALOG_RADIUS), p.surface);
     painter.rect_stroke(
@@ -3389,6 +3722,36 @@ fn field_row(ui: &mut egui::Ui, label: &str, value: &mut String, pick: Option<(&
             }
         }
     });
+}
+
+/// 挑一个字体文件（界面字体的「选择字体路径…」）。打开时尽量落在当前字体所在目录：
+/// 自定义路径就顺着它找，预设 key 就直接开系统字体目录。
+/// `ui_font` 里可能是预设 key，也可能是一个字体文件路径；拆成
+/// 「预设草稿 / 是否自定义 / 路径草稿」三份给「界面设置」用。
+fn split_ui_font(spec: &str) -> (String, bool, String) {
+    let s = spec.trim();
+    if !s.is_empty() && !fonts::is_preset(s) {
+        (String::new(), true, s.to_owned())
+    } else {
+        (s.to_owned(), false, String::new())
+    }
+}
+
+fn pick_font_file(current: &str) -> Option<String> {
+    let mut dlg = rfd::FileDialog::new()
+        .set_title("选择字体文件")
+        .add_filter("字体文件", &["ttf", "ttc", "otf"]);
+    let dir = if fonts::is_preset(current) {
+        Some(std::path::PathBuf::from(r"C:\Windows\Fonts"))
+    } else {
+        config::resolve_path(current)
+            .parent()
+            .map(std::path::Path::to_path_buf)
+    };
+    if let Some(dir) = dir.filter(|d| d.is_dir()) {
+        dlg = dlg.set_directory(dir);
+    }
+    dlg.pick_file().map(|p| p.display().to_string())
 }
 
 fn label_cell(ui: &mut egui::Ui, text: &str, color: Color32) {
@@ -3656,5 +4019,77 @@ mod args_tests {
         let b = p(&["--query", "kkkk"]);
         assert_eq!(b.query, "kkkk");
         assert_eq!(b.mode, Mode::Roots);
+    }
+}
+
+#[cfg(test)]
+mod dialog_pos_tests {
+    use super::*;
+
+    fn rect(x: f32, y: f32, w: f32, h: f32) -> egui::Rect {
+        egui::Rect::from_min_size(egui::pos2(x, y), vec2(w, h))
+    }
+
+    #[test]
+    fn dialog_center_matches_main_center() {
+        // 主窗 330x180 在屏幕中下，设置窗 700x560 比它大得多：两者中心重合。
+        let main = rect(300.0, 600.0, 330.0, 180.0);
+        let size = vec2(700.0, 560.0);
+        let p = dialog_pos_from(main, size);
+        assert!((p.x + size.x * 0.5 - main.center().x).abs() < 0.01);
+        assert!((p.y + size.y * 0.5 - main.center().y).abs() < 0.01);
+    }
+
+    #[test]
+    fn dialog_never_pokes_past_top_edge() {
+        // 主窗贴着屏幕顶上（center.y=90）时，560 高的设置窗原本会算到 -190。
+        let p = dialog_pos_from(rect(0.0, 0.0, 330.0, 180.0), vec2(700.0, 560.0));
+        assert_eq!(p.y, DIALOG_EDGE);
+    }
+
+    #[test]
+    fn dialog_follows_main_window() {
+        // 主窗往右下挪 100px，设置窗跟着挪 100px（位置是算出来的，不是定死的坐标）。
+        let size = vec2(700.0, 560.0);
+        let a = dialog_pos_from(rect(0.0, 400.0, 330.0, 180.0), size);
+        let b = dialog_pos_from(rect(100.0, 500.0, 330.0, 180.0), size);
+        assert!((b.x - a.x - 100.0).abs() < 0.01);
+        assert!((b.y - a.y - 100.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn popup_room_fits_whole_list() {
+        // 窗口高（卡片 + 透明区）必须放得下从列表起点往下的一整张列表。
+        assert!(ui_settings_card_h() + font_popup_room() >= font_popup_top() + FONT_POPUP_MAX_H);
+    }
+
+    #[test]
+    fn menu_boost_height_fits_whole_menu() {
+        // 菜单本体 ≈165 点、从标题栏下面铺开，窗口得比它高，否则最后几项被裁掉。
+        assert!(MENU_MIN_H >= TITLE_H + 165.0);
+        // 注释模式只查到一条结果时窗口就一行高（实测 98 点），必须能被下限撑起来。
+        let one_dict_row = TITLE_H + HEAD_H + (DICT_ROW_MIN_H + LINE_H) + LINE_H;
+        assert!(one_dict_row < MENU_MIN_H);
+        // 字号调到最小时「3 行」只有 50 来点，说明不能拿 3 行当唯一依据。
+        assert!(window_height(MENU_MIN_ROWS, 18.0) < MENU_MIN_H);
+    }
+
+    #[test]
+    fn card_height_is_summed_not_hardcoded() {
+        // 卡片高由各行高度加起来，改 FIELD_H 会自动跟着变（这里只校验公式自洽）。
+        let expect = TITLE_H
+            + DIALOG_PAD * 2.0
+            + FIELD_H
+            + 12.0
+            + 13.0
+            + FIELD_H
+            + 10.0
+            + FIELD_H
+            + 8.0
+            + FIELD_H;
+        assert!((ui_settings_card_h() - expect).abs() < 0.01);
+        // 内容（到最后一行底部）必须落在按钮上方，否则会叠在一起。
+        let content_bottom = DIALOG_PAD + FIELD_H + 12.0 + 13.0 + FIELD_H + 10.0 + FIELD_H;
+        assert!(content_bottom + 8.0 <= ui_settings_card_h() - DIALOG_PAD - FIELD_H + 0.01);
     }
 }

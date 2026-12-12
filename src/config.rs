@@ -192,7 +192,8 @@ pub struct Config {
     pub dark_mode: bool,
     /// 窗口是否置顶（标题栏图钉键的状态），默认开。
     pub always_on_top: bool,
-    /// 界面字体（`fonts::UI_FONTS` 里的 key，如 `msyh`）；空串 = 用默认字体。
+    /// 界面字体：`fonts::UI_FONTS` 里的 key（如 `msyh`），或直接写字体文件路径
+    /// （绝对路径 / 相对程序目录，跟别的路径一个规矩）；空串 = 用默认字体。
     pub ui_font: String,
     /// 汉字列宽（像素），默认 56。
     pub hanzi_width: i32,
@@ -219,6 +220,9 @@ pub struct Config {
     /// 字根模式的匹配方式（`MatchMode`），默认「开头」——原来就是精确 + 开头，
     /// 精确排在开头前面，选「开头」保持老行为不变。
     pub roots_match: MatchMode,
+    /// 字根字体回退：打开后字根列的字体链与汉字列一致（界面字体 + 扩展区兜底），
+    /// 字根字体里没有的字符也能正常显示。默认关，保持老行为。
+    pub roots_fallback: bool,
 }
 
 /// 查询的匹配方式（「注释路径 / 反查路径」两个设置窗里都能选）。
@@ -295,6 +299,7 @@ impl Default for Config {
             dict_text_size: DICT_TEXT_SIZE_DEFAULT,
             dict_match: MatchMode::Fuzzy,
             roots_match: MatchMode::Prefix,
+            roots_fallback: false,
         }
     }
 }
@@ -426,6 +431,10 @@ impl Config {
                             if let Some(v) = parse_font_size(raw) {
                                 cfg.dict_text_size = v;
                             }
+                        }
+                        // 字根列的字体回退（只属于反查模式）。
+                        "fallback" | "roots_fallback" if is_roots_cfg => {
+                            cfg.roots_fallback = raw.trim_matches(['\'', '"']).eq_ignore_ascii_case("true");
                         }
                         _ => {}
                     }
@@ -584,7 +593,10 @@ impl Config {
              # 路径可写绝对路径，也可写相对程序目录的路径（开头 \\ 可省），如 \\data\\pinyin_map.txt。\n\
              # 每套码表占一个 [表]，表名随意；想多一列就复制一段改个表名，填好五个键。\n\
              # view_rows_min / view_rows_max 是行数区间（结果少时收到 min、多时到 max）。\n\
-             # ui_font 界面字体：msyh 雅黑 / deng 等线 / simsun 宋体 / simhei 黑体 / simkai 楷体 / segoe。\n\
+             # ui_font 界面字体：msyh 雅黑 / deng 等线 / simsun 宋体 / fangsong 仿宋 / simhei 黑体 / simkai 楷体 / segoe；\n\
+             #   也可以直接写字体文件路径（绝对路径，或相对程序目录，如 \\data\\华文宋体.ttf），\n\
+             #   机器上没有华文宋体（Office 附带）时，宋体会退成仿宋，这时换成自备的宋体文件即可。\n\
+             #   「界面设置」里字体下拉选「自定义」，下面那行可直接挑文件，不用手改这里。\n\
              # [hanzi] / [pinyin] 两段：width 列宽（30~400），show 是否显示这一列；\n\
              # [pinyin] 里另有 path 拼音码表路径。\n",
         );
@@ -639,8 +651,15 @@ impl Config {
         text.push_str(&format!("match = '{}'\n", self.dict_match.as_str()));
 
         // 字根模式（反查）的匹配方式，单独一段。
-        text.push_str("\n# 反查（字根模式）的匹配方式：exact 精确 / prefix 开头 / fuzzy 模糊。\n[roots]\n");
+        text.push_str(
+            "\n# 反查（字根模式）的匹配方式：exact 精确 / prefix 开头 / fuzzy 模糊。\n\
+             # fallback 字根字体回退：true 时字根列的字体链与汉字列一致，\n\
+             #   字根字体里没有的字符用界面字体 / 扩展区兜底显示。\n[roots]\n",
+        );
         text.push_str(&format!("match = '{}'\n", self.roots_match.as_str()));
+        text.push_str("fallback = ");
+        text.push_str(if self.roots_fallback { "true" } else { "false" });
+        text.push('\n');
 
         for (i, sc) in self.schemas.iter().enumerate() {
             let key = section_key(sc, i);
@@ -1209,6 +1228,23 @@ font_family = '字根06'
     }
 
     /// 列宽上限放到 2000：400 已经卡不住注释这种长释义了。
+    #[test]
+    fn roots_fallback_round_trips() {
+        // 默认关：老配置文件读进来行为不变。
+        assert!(!Config::default().roots_fallback);
+        assert!(!Config::parse("").roots_fallback);
+        // `[roots]` 段里的 fallback 只影响反查，不会被当成码表收成一列。
+        let c = Config::parse("[roots]\nmatch = 'fuzzy'\nfallback = true\n");
+        assert!(c.roots_fallback);
+        assert_eq!(c.roots_match, super::MatchMode::Fuzzy);
+        assert!(c.schemas.iter().all(|s| s.key != "roots"));
+        // 写回去也要有。
+        assert!(c.to_toml().contains("fallback = true"), "{}", c.to_toml());
+        // 注释模式那段里的 fallback 不该串到反查来。
+        let c = Config::parse("[dict_ui]\nfallback = true\n");
+        assert!(!c.roots_fallback);
+    }
+
     #[test]
     fn wide_columns_are_not_clamped_at_400() {
         assert!(FRONT_WIDTH_MAX >= 1200);
