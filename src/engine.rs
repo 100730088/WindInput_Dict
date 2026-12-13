@@ -1,5 +1,5 @@
 use crate::config::Config;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +32,11 @@ struct CommentTable {
     entries: Vec<(String, String)>,
     /// 与 `entries` 一一对应的编码（text 列优先作显示名时，码仍保留一份）。
     codes: Vec<String>,
+    /// 与 `entries` 一一对应的小写词条名。查询时避免对每条词库重复分配小写串。
+    /// 用 Unicode `to_lowercase()`（同 `HitRank::of`），不是 `to_ascii_lowercase()`。
+    words_lower: Vec<String>,
+    /// 与 `codes` 一一对应的小写编码，理由同上。
+    codes_lower: Vec<String>,
     /// 原样键 → entries 下标（text 列）。
     exact: HashMap<String, usize>,
     /// 小写键 → entries 下标（`apple` 也能查到 `Apple`）。
@@ -353,21 +358,27 @@ impl Engine {
     /// - 输入是汉字（如 `的`）→ 词库里正好有「的」才命中，否则空。
     pub fn dict_hits(&self, input: &str, limit: usize, mode: crate::config::MatchMode) -> Vec<DictHit> {
         let q = input.trim();
-        if q.is_empty() {
+        if q.is_empty() || limit == 0 {
             return Vec::new();
         }
-        // 候选：(匹配等级, 词库顺序, 词条下标)，先全收再统一排序。
-        let mut cands: Vec<(HitRank, usize, usize, usize)> = Vec::new();
+        // 查询词只小写一次；词库侧的 `words_lower` / `codes_lower` 在加载时就存好了，
+        // 整条扫描路径不再有条数级分配（原先每条都要 to_lowercase 两遍）。
+        let ql = q.to_lowercase();
+
+        // 候选键：(匹配等级, 词库顺序, 词条下标)。元组的自然序正是原来的排序规则：
+        // 先质量，再词库顺序，再文件顺序（词库按权重排，靠前的更常用）。
+        type Cand = (HitRank, usize, usize);
+        let mut cands: Vec<Cand> = Vec::new();
         for (ti, t) in self.comments.iter().enumerate() {
             if !t.show || !t.error.is_empty() {
                 continue;
             }
-            for (i, (word, _)) in t.entries.iter().enumerate() {
-                let mut best = HitRank::matches(mode, word, q);
+            for i in 0..t.entries.len() {
+                let mut best = HitRank::matches_lower(mode, &t.words_lower[i], &ql);
                 // 词条名不匹配时，再看编码（`pingguo` → 「苹果」）。
                 if best.is_none() {
-                    if let Some(code) = t.codes.get(i).filter(|c| !c.is_empty()) {
-                        best = HitRank::matches(mode, code, q).map(|r| match r {
+                    if let Some(code) = t.codes_lower.get(i).filter(|c| !c.is_empty()) {
+                        best = HitRank::matches_lower(mode, code, &ql).map(|r| match r {
                             // 编码命中比词条名命中低一档，避免抢在词条前面。
                             HitRank::Exact => HitRank::Prefix,
                             other => other,
@@ -375,16 +386,56 @@ impl Engine {
                     }
                 }
                 if let Some(rank) = best {
-                    cands.push((rank, ti, i, 0));
+                    cands.push((rank, ti, i));
                 }
             }
         }
-        // 排序：先质量，再词库顺序，再文件顺序（词库按权重排，靠前的更常用）。
-        cands.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+        if cands.is_empty() {
+            return Vec::new();
+        }
+
+        // top-k：原实现是「全排序 → 顺序归并 → 满 limit 行即停」，真正会参与归并的
+        // 只是 key 不超过「第 limit 个不同词代表键」的那批候选。用容量 limit 的最大堆
+        // 把这个上界（cutoff）找出来，就不必对整表排序。
+        let cutoff = if cands.len() <= limit {
+            // 候选还不够 limit 条，全部参与。
+            (HitRank::Subsequence, usize::MAX, usize::MAX)
+        } else {
+            // 最大堆：堆顶是堆内最大的 key；新候选更小才换掉它，留下的就是最小的 limit 个。
+            let mut heap: BinaryHeap<Cand> = BinaryHeap::new();
+            // seen 借用预存的小写串，零分配。它只做保守去重：Unicode 小写相同但
+            // eq_ignore_ascii_case 为假（如 CAFÉ / café）时会被当成同一个词，
+            // 只会让 cutoff 偏大、多扫几条，归并阶段仍按原逻辑截断，结果不变。
+            let mut seen: HashSet<&str> = HashSet::new();
+            for &(rank, ti, i) in &cands {
+                let wl = self.comments[ti].words_lower[i].as_str();
+                if seen.contains(wl) {
+                    continue;
+                }
+                if heap.len() < limit {
+                    seen.insert(wl);
+                    heap.push((rank, ti, i));
+                } else if (rank, ti, i) < *heap.peek().unwrap() {
+                    let old = heap.pop().unwrap();
+                    seen.remove(self.comments[old.1].words_lower[old.2].as_str());
+                    seen.insert(wl);
+                    heap.push((rank, ti, i));
+                }
+            }
+            if heap.len() < limit {
+                (HitRank::Subsequence, usize::MAX, usize::MAX)
+            } else {
+                *heap.peek().unwrap()
+            }
+        };
+
+        // 只留 cutoff 以内的候选并排序，规模约等于 limit 而不是整表。
+        cands.retain(|c| *c <= cutoff);
+        cands.sort_unstable();
 
         // 按词条归并：同一个词在多份词库里都有时，合成一条、各来源各占一块。
         let mut out: Vec<DictHit> = Vec::new();
-        for (_, ti, i, _) in cands {
+        for (_, ti, i) in cands {
             if out.len() >= limit {
                 break;
             }
@@ -431,20 +482,28 @@ pub enum HitRank {
 impl HitRank {
     /// 一个候选词对查询词的匹配等级；不匹配返回 None。
     ///
-    /// 全部按小写比较（`APPLE` 也能查到 `Apple`）。
+    /// 全部按小写比较（`APPLE` 也能查到 `Apple`）。调用方若已持有小写串，
+    /// 直接走 `of_lower` 省掉这里的两次分配。
     pub fn of(word: &str, query: &str) -> Option<Self> {
-        if query.is_empty() {
-            return None;
-        }
         let w = word.to_lowercase();
         let q = query.to_lowercase();
+        Self::of_lower(&w, &q)
+    }
+
+    /// 与 `of` 同语义，但要求两个入参已经是 Unicode 小写。
+    /// 词库侧的小写在加载时就存好了（`CommentTable::words_lower`），
+    /// 查询词由 `dict_hits` 小写一次，于是整条查询路径零分配。
+    pub fn of_lower(w: &str, q: &str) -> Option<Self> {
+        if q.is_empty() {
+            return None;
+        }
         if w == q {
             return Some(Self::Exact);
         }
-        if w.starts_with(&q) {
+        if w.starts_with(q) {
             return Some(Self::Prefix);
         }
-        if w.contains(&q) {
+        if w.contains(q) {
             return Some(Self::Contains);
         }
         // 子序列：查询词的每个字符按顺序出现即可（中间可以隔字）。
@@ -463,8 +522,19 @@ impl HitRank {
 
     /// 按用户选的模式判定：`Exact` 只认完全一致、`Prefix` 认精确与开头、`Fuzzy` 全认。
     pub fn matches(mode: crate::config::MatchMode, word: &str, query: &str) -> Option<Self> {
+        let w = word.to_lowercase();
+        let q = query.to_lowercase();
+        Self::matches_lower(mode, &w, &q)
+    }
+
+    /// 与 `matches` 同语义，入参须已小写。
+    pub fn matches_lower(
+        mode: crate::config::MatchMode,
+        w_lower: &str,
+        q_lower: &str,
+    ) -> Option<Self> {
         use crate::config::MatchMode;
-        let rank = Self::of(word, query)?;
+        let rank = Self::of_lower(w_lower, q_lower)?;
         match mode {
             MatchMode::Exact if rank != Self::Exact => None,
             MatchMode::Prefix if rank > Self::Prefix => None,
@@ -707,6 +777,9 @@ fn parse_dict_yaml(text: &str, table: &mut CommentTable) {
         let idx = table.entries.len();
         table.entries.push((display.clone(), comment));
         table.codes.push(code.clone());
+        // 预存小写：查询时按条做 to_lowercase 曾是主要瓶颈（8.7 万条 × 每次查询）。
+        table.words_lower.push(display.to_lowercase());
+        table.codes_lower.push(code.to_lowercase());
         // 同键取第一条：词库按权重从高到低排，第一条就是最该显示的。
         if table.exact.contains_key(&display) {
             // 这个词在库里不止一条：记进 dups，查询时把它所有释义都收进来分块显示。
@@ -786,6 +859,86 @@ fn is_latin_letter(c: char) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn topk_dict_hits_matches_full_scan() {
+        // 回归保护：top-k 的 cutoff 剪枝不得改变输出。用一份会触发堆路径的词库
+        // （词条数 > limit），把结果与朴素全排序实现逐字段对比。
+        fn naive(eng: &Engine, input: &str, limit: usize, mode: crate::config::MatchMode) -> Vec<DictHit> {
+            if input.trim().is_empty() { return Vec::new(); }
+            let q = input.trim();
+            let mut cands: Vec<(HitRank, usize, usize)> = Vec::new();
+            for (ti, t) in eng.comments.iter().enumerate() {
+                if !t.show || !t.error.is_empty() { continue; }
+                for (i, (word, _)) in t.entries.iter().enumerate() {
+                    let mut best = HitRank::matches(mode, word, q);
+                    if best.is_none() {
+                        if let Some(code) = t.codes.get(i).filter(|c| !c.is_empty()) {
+                            best = HitRank::matches(mode, code, q).map(|r| match r {
+                                HitRank::Exact => HitRank::Prefix,
+                                other => other,
+                            });
+                        }
+                    }
+                    if let Some(rank) = best { cands.push((rank, ti, i)); }
+                }
+            }
+            cands.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+            let mut out: Vec<DictHit> = Vec::new();
+            for (_, ti, i) in cands {
+                if out.len() >= limit { break; }
+                let t = &eng.comments[ti];
+                let word = t.entries[i].0.clone();
+                let text = t.entries[i].1.clone();
+                let code = t.codes.get(i).cloned().unwrap_or_default();
+                if let Some(p) = out.iter().position(|h| h.word.eq_ignore_ascii_case(&word)) {
+                    let dup = out[p].froms.iter().any(|(f, tx)| *f == t.name && *tx == text);
+                    if !dup { out[p].froms.push((t.name.clone(), text)); }
+                    if out[p].code.is_empty() { out[p].code = code; }
+                } else {
+                    out.push(DictHit { word, code, froms: vec![(t.name.clone(), text)] });
+                }
+            }
+            out
+        }
+
+        // 300 条：含大小写变体、重复词、编码列，确保命中数 > limit 走堆路径。
+        let mut lines = String::from("---\nname: t\ncolumns: [text, code, comment]\n...\n");
+        for i in 0..300 {
+            let word = if i % 17 == 0 { format!("App{}", i) } else { format!("app{}", i) };
+            let code = format!("ap{}", i);
+            lines.push_str(&format!("{}\t{}\t释义{}\n", word, code, i));
+        }
+        let dict = temp_file("topk.dict.yaml", &lines);
+        let mut cfg = Config::default();
+        cfg.pinyin_path = temp_file("py_topk.txt", "U+5DE5: gONG\n").to_string_lossy().into_owned();
+        cfg.schemas.truncate(1);
+        cfg.schemas[0].spelling_path =
+            temp_file("w86_topk.txt", "工\t字根\taaaa\tU+5DE5\n").to_string_lossy().into_owned();
+        cfg.comments = vec![crate::config::CommentConfig {
+            key: "comment_topk".into(),
+            name: "测试词库".into(),
+            path: dict.to_string_lossy().into_owned(),
+            show: true,
+        }];
+        let mut engine = Engine::load(&cfg);
+        engine.load_comments(&cfg);
+
+        use crate::config::MatchMode;
+        for mode in [MatchMode::Fuzzy, MatchMode::Prefix, MatchMode::Exact] {
+            for q in ["app", "APP", "ap1", "p2", "app1"] {
+                for limit in [1usize, 3, 20, 200] {
+                    assert_eq!(
+                        engine.dict_hits(q, limit, mode),
+                        naive(&engine, q, limit, mode),
+                        "q={q:?} limit={limit} mode={mode:?}"
+                    );
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(dict.parent().unwrap());
+    }
+
     use super::*;
 
     fn temp_file(name: &str, content: &str) -> std::path::PathBuf {
