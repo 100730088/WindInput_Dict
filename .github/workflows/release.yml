@@ -19,6 +19,7 @@ jobs:
       # 图标经 build.rs 用 windres 写进 exe；windows-latest 不自带，用 msys2 装。
       # binutils 提供 windres，gcc 是 gnu 工具链的链接器。
       - uses: msys2/setup-msys2@v2
+        id: msys2
         with:
           msystem: MINGW64
           install: mingw-w64-x86_64-binutils mingw-w64-x86_64-gcc
@@ -26,10 +27,21 @@ jobs:
 
       - name: 把 windres/gcc 加入 PATH
         shell: pwsh
+        env:
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
         run: |
-          $msys = 'C:\msys64\mingw64\bin'
-          foreach ($tool in 'windres.exe', 'gcc.exe') {
-            if (-not (Test-Path (Join-Path $msys $tool))) { throw "$tool 未找到" }
+          # 安装位置可能是 C:\msys64 或 D:\a\_temp\msys64，用 action 输出动态取。
+          $msys = Join-Path $MSYS2_LOCATION 'mingw64\bin'
+          if (-not (Test-Path $msys)) { throw "目录不存在: $msys（MSYS2_LOCATION=$MSYS2_LOCATION）" }
+          # 文件名可能是 windres.exe 或 x86_64-w64-mingw32-windres.exe，宽松匹配。
+          foreach ($pattern in 'windres.exe', 'gcc.exe') {
+            $hit = Get-ChildItem $msys -Filter "*$pattern" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $hit) {
+              "列出 $msys 下的可执行文件：" | Write-Host
+              Get-ChildItem $msys -Filter '*.exe' | Select-Object -ExpandProperty Name | Write-Host
+              throw "未找到 $pattern"
+            }
+            Write-Host "找到 $($hit.FullName)"
           }
           Add-Content -Path $env:GITHUB_PATH -Value $msys -Encoding utf8
 
