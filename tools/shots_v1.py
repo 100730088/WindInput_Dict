@@ -6,12 +6,12 @@ import time
 
 from PIL import ImageGrab
 
-sys.path.insert(0, r"D:/WorkBuddy/2026-12-04-17-21-52/WindInput_Dict/tools")
+sys.path.insert(0, r"D:/CodeBuddy/WindInput_Dict/tools")
 from shot_settings import find
 
 u = ctypes.windll.user32
 u.SetProcessDPIAware()
-ROOT = r"D:/WorkBuddy/2026-12-04-17-21-52/WindInput_Dict"
+ROOT = r"D:/CodeBuddy/WindInput_Dict"
 EXE = ROOT + r"/WindInput_Dict.exe"
 DOCS = ROOT + r"/docs"
 

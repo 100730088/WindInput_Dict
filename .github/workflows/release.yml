@@ -1,0 +1,77 @@
+name: Release
+
+# 打 v* 标签推送后自动构建并发布：git tag v1.4.2 && git push origin v1.4.2
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # 图标经 build.rs 用 windres 写进 exe；windows-latest 不自带，用 msys2 装。
+      # binutils 提供 windres（build.rs 嵌图标用），gcc 是 gnu target 的链接器。
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: mingw-w64-x86_64-binutils mingw-w64-x86_64-gcc
+
+      - name: 把 windres/gcc 加入 PATH
+        shell: pwsh
+        run: |
+          $msys = 'C:\msys64\mingw64\bin'
+          foreach ($tool in 'windres.exe', 'gcc.exe') {
+            if (-not (Test-Path (Join-Path $msys $tool))) { throw "$tool 未找到" }
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $msys -Encoding utf8
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      # 显式指定 gnu target，与本机一致；链接器用上面装好的 mingw gcc。
+      - name: 构建
+        run: cargo build --release --target x86_64-pc-windows-gnu
+        env:
+          CARGO_TERM_COLOR: always
+
+      - name: 校验 exe 图标已嵌入
+        shell: pwsh
+        run: |
+          $exe = 'target\x86_64-pc-windows-gnu\release\WindInput_Dict.exe'
+          if (-not (Test-Path $exe)) { throw "构建产物不存在: $exe" }
+          $b = [System.IO.File]::ReadAllBytes((Resolve-Path $exe))
+          $lf = [BitConverter]::ToInt32($b, 0x3C)
+          $dirs = [BitConverter]::ToInt32($b, $lf + 24 + 108)
+          $resRva = [BitConverter]::ToInt32($b, $lf + 24 + 112 + 16)
+          if ($dirs -lt 3 -or $resRva -eq 0) { throw 'exe 缺少资源节（图标可能未嵌入）' }
+          Write-Host "图标资源节 RVA: 0x$('{0:X}' -f $resRva)"
+
+      - name: 组装发布目录
+        shell: pwsh
+        run: |
+          Copy-Item 'target\x86_64-pc-windows-gnu\release\WindInput_Dict.exe' 'Releases\WindInput_Dict.exe' -Force
+          Get-ChildItem 'Releases' -Recurse | Select-Object FullName, Length
+
+      - name: 打包 zip
+        shell: pwsh
+        run: |
+          $tag = '${{ github.ref_name }}'
+          $zip = "WindInput_Dict_$tag.zip"
+          # 只压 Releases 里的内容，不带外层目录名
+          $items = Get-ChildItem 'Releases' -Force
+          Compress-Archive -Path $items.FullName -DestinationPath $zip -CompressionLevel Optimal
+          Get-Item $zip | Select-Object Name, Length
+
+      - name: 发布到 GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: WindInput_Dict_${{ github.ref_name }}.zip
+          generate_release_notes: true
+          fail_on_unmatched_files: true

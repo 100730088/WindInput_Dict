@@ -241,23 +241,44 @@ cargo test        # 19 项：配置解析/回落/钳制、码表解析、拼音�
 
 ```
 WindInput_Dict/
-├─ WindInput_Dict.exe
-├─ config.toml
-├─ data/                       # 码表、拼音表、字根字体
-│  ├─ wubi86_spelling.txt
-│  ├─ 98wb_spelling.txt
-│  ├─ 06wb_spelling.txt
-│  ├─ pinyin_map.txt
-│  └─ 文楷字根.ttf
-├─ docs/                       # 截图
+├─ Releases/                   # 发布单元：整个目录拷走即可运行
+│  ├─ WindInput_Dict.exe
+│  ├─ config.toml              # 配置（按 exe 目录定位）
+│  ├─ data/                    # 码表、拼音表、字根字体
+│  │  ├─ wubi86_spelling.txt
+│  │  ├─ 98wb_spelling.txt
+│  │  ├─ 06wb_spelling.txt
+│  │  ├─ pinyin_map.txt
+│  │  └─ 文楷字根.ttf
+├─ dist/                       # 历史发布 zip 归档
+├─ docs/                       # README 引用的截图
+│  └─ _archive/                # 开发期过程截图（不进仓库）
 ├─ tools/                      # 开发期 UI 校验脚本
+├─ .github/workflows/release.yml  # 打 v* tag 自动构建并发布 GitHub Release
+├─ build.rs                    # 把 📚 图标写进 exe 资源（windres）
+├─ Cargo.toml / Cargo.lock
 └─ src/
    ├─ main.rs                  # 窗口、标题栏、列表、设置/帮助窗口、交互
    ├─ config.rs                # config.toml 解析/生成、路径解析
    ├─ engine.rs                # 码表加载、拼音索引、查询
    ├─ fonts.rs                 # 系统字体与字根字体注册
-   └─ win_edge.rs              # 去掉无边框窗顶部那 1px 非客户区
+   ├─ win_edge.rs              # 去掉无边框窗顶部那 1px 非客户区
+   ├─ icon_data.rs             # 📚 图标：解码内嵌 PNG 供窗口图标用
+   └─ book.png                 # 📚 图标源图（256×256，约 15KB）
 ```
+
+## 发布
+
+程序图标（📚）由 `build.rs` 用 windres 写进 exe 资源，构建时需 PATH 里有 `windres`（本机在 `D:\CodeBuddy\toolchains\mingw\mingw64\bin`）。
+
+打 `v*` 标签推送后，GitHub Actions 会自动构建、打包 `Releases/` 并发布到 Release：
+
+```bash
+git tag v1.4.2
+git push origin v1.4.2
+```
+
+CI 用 msys2 装 `windres` + `gcc`，产物为 `WindInput_Dict_v1.4.2.zip`（根目录 exe + config.toml + data/）。也可本地打包：`cargo build --release` 后把 `target/release/WindInput_Dict.exe` 拷进 `Releases/`，压缩整个目录即可。
 
 ## 已知限制
 

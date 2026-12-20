@@ -11,6 +11,7 @@
 #![windows_subsystem = "windows"]
 
 mod fonts;
+mod icon_data;
 
 // Windows 专用：去掉无边框窗顶部那 1px 深色非客户区（winit 为露投影留的）。
 #[cfg(windows)]
@@ -427,7 +428,7 @@ fn config_path() -> PathBuf {
     if local.exists() {
         local
     } else {
-        PathBuf::from(r"D:\WorkBuddy\2026-12-04-17-21-52\WindInput_Dict\config.toml")
+        PathBuf::from(r"D:\CodeBuddy\WindInput_Dict\Releases\config.toml")
     }
 }
 
@@ -677,7 +678,13 @@ fn main() -> eframe::Result<()> {
             } else {
                 WindowLevel::Normal
             })
-            .with_title("WindInput_Dict"),
+            .with_title("WindInput_Dict")
+            // 📚 窗口/任务栏图标（exe 文件图标另由 build.rs 写进资源）。
+            .with_icon(egui::IconData {
+                rgba: icon_data::icon_rgba(64),
+                width: 64,
+                height: 64,
+            }),
         ..Default::default()
     };
 
@@ -3765,38 +3772,60 @@ fn label_cell(ui: &mut egui::Ui, text: &str, color: Color32) {
     );
 }
 
-/// 勾选框：原生方框样式（1px 边 + 3px 圆角），勾上就整格填 accent，**不画对勾**。
+/// 勾选框：按钮底 + 蓝底白勾（照 TypingPractice 的「乱序 / 去除空格」样式）。
 /// 方框、文字都可点；宽高按文字量出来，直接塞进 horizontal 里用。
 fn check_box(ui: &mut egui::Ui, checked: &mut bool, label: &str, dark: bool) -> egui::Response {
     let p = pal(dark);
-    let box_sz = 15.0;
-    let gap = 7.0;
+    let box_sz = 14.0;
+    let gap = 6.0;
+    let pad = 8.0;
     let h = FIELD_H;
     let font = FontId::proportional(UI_SIZE);
-    let text_w = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), p.text).size().x;
-    let (rect, mut resp) = ui.allocate_exact_size(vec2(box_sz + gap + text_w, h), Sense::click());
+    let text_color = ui.visuals().text_color();
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), text_color)
+        .size()
+        .x;
+    let (rect, mut resp) =
+        ui.allocate_exact_size(vec2(pad * 2.0 + box_sz + gap + text_w, h), Sense::click());
     if resp.clicked() {
         *checked = !*checked;
         resp.mark_changed();
     }
+    let vis = ui.style().interact(&resp);
+    ui.painter()
+        .rect(rect, vis.corner_radius, vis.weak_bg_fill, vis.bg_stroke, egui::StrokeKind::Inside);
     let bx = egui::Rect::from_center_size(
-        pos2(rect.left() + box_sz * 0.5, rect.center().y),
+        pos2(rect.left() + pad + box_sz * 0.5, rect.center().y),
         vec2(box_sz, box_sz),
     );
-    let (fill, stroke) = if *checked {
-        (p.accent, Stroke::new(1.0, p.accent))
-    } else if resp.hovered() {
-        (p.surface, Stroke::new(1.0, p.accent))
+    if *checked {
+        ui.painter().rect_filled(bx, CornerRadius::same(3), p.accent);
+        let c = bx.center();
+        ui.painter().line_segment(
+            [pos2(c.x - 3.5, c.y + 0.2), pos2(c.x - 1.0, c.y + 2.8)],
+            Stroke::new(1.6, Color32::WHITE),
+        );
+        ui.painter().line_segment(
+            [pos2(c.x - 1.0, c.y + 2.8), pos2(c.x + 3.8, c.y - 2.6)],
+            Stroke::new(1.6, Color32::WHITE),
+        );
     } else {
-        (p.surface, Stroke::new(1.0, p.border))
-    };
-    ui.painter().rect(bx, CornerRadius::same(3), fill, stroke, egui::StrokeKind::Inside);
+        ui.painter().rect(
+            bx,
+            CornerRadius::same(3),
+            p.surface,
+            Stroke::new(1.0, if resp.hovered() { p.accent } else { p.border }),
+            egui::StrokeKind::Inside,
+        );
+    }
     ui.painter().text(
         pos2(bx.right() + gap, rect.center().y),
         Align2::LEFT_CENTER,
         label,
         font,
-        p.text,
+        text_color,
     );
     resp
 }

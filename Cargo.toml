@@ -23,6 +23,13 @@ eframe = { version = "0.38", default-features = false, features = [
 # 这里直接关掉，Windows 只走 win32 那套。
 rfd = { version = "0.17.2", default-features = false }
 
+# 📚 程序图标：解码内嵌的 PNG 给窗口图标用（png feature 已由 eframe/arboard 启用，无额外开销）。
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[build-dependencies]
+# build.rs 把 📚 PNG 编码成 ico 的各尺寸 PNG 条目写进 exe 资源。
+image = { version = "0.25", default-features = false, features = ["png"] }
+
 # 体积相关（实测 4.50MB → 3.83MB）：
 #   opt-level = "z"           体积优先（改 "s" 反而大 390KB）
 #   lto + codegen-units = 1   跨 crate 内联去重

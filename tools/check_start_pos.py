@@ -9,14 +9,14 @@ import subprocess
 import sys
 import time
 
-sys.path.insert(0, r"D:/WorkBuddy/2026-12-04-17-21-52/WindInput_Dict/tools")
+sys.path.insert(0, r"D:/CodeBuddy/WindInput_Dict/tools")
 from shot_settings import find
 
 u = ctypes.windll.user32
 u.SetProcessDPIAware()
 
-exe = sys.argv[1] if len(sys.argv) > 1 else r"D:/WorkBuddy/2026-12-04-17-21-52/WindInput_Dict/WindInput_Dict.exe"
-cwd = sys.argv[2] if len(sys.argv) > 2 else r"D:/WorkBuddy/2026-12-04-17-21-52/WindInput_Dict"
+exe = sys.argv[1] if len(sys.argv) > 1 else r"D:/CodeBuddy/WindInput_Dict/WindInput_Dict.exe"
+cwd = sys.argv[2] if len(sys.argv) > 2 else r"D:/CodeBuddy/WindInput_Dict"
 
 sw, sh = u.GetSystemMetrics(0), u.GetSystemMetrics(1)
 print("屏幕: %dx%d" % (sw, sh))

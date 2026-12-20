@@ -8,8 +8,8 @@ __pycache__/
 .idea/
 *.pdb
 
-# 开发期的临时记录，不进仓库
-/docs/removed-screenshots.txt
+# 开发期的临时记录 / 过程截图，不进仓库
+/docs/_archive/
 
 # 发布用的打包产物
 /dist/
