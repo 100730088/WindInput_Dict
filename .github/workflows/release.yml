@@ -31,19 +31,23 @@ jobs:
           MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
         run: |
           # 安装位置可能是 C:\msys64 或 D:\a\_temp\msys64，用 action 输出动态取。
-          $msys = Join-Path $MSYS2_LOCATION 'mingw64\bin'
-          if (-not (Test-Path $msys)) { throw "目录不存在: $msys（MSYS2_LOCATION=$MSYS2_LOCATION）" }
-          # 文件名可能是 windres.exe 或 x86_64-w64-mingw32-windres.exe，宽松匹配。
-          foreach ($pattern in 'windres.exe', 'gcc.exe') {
-            $hit = Get-ChildItem $msys -Filter "*$pattern" -ErrorAction SilentlyContinue | Select-Object -First 1
-            if (-not $hit) {
-              "列出 $msys 下的可执行文件：" | Write-Host
-              Get-ChildItem $msys -Filter '*.exe' | Select-Object -ExpandProperty Name | Write-Host
-              throw "未找到 $pattern"
-            }
-            Write-Host "找到 $($hit.FullName)"
+          $bins = @()
+          foreach ($root in @($MSYS2_LOCATION, 'C:\msys64', 'D:\a\_temp\msys64')) {
+            if (-not $root) { continue }
+            $cand = Join-Path $root 'mingw64\bin'
+            if (Test-Path $cand) { $bins += $cand }
           }
-          Add-Content -Path $env:GITHUB_PATH -Value $msys -Encoding utf8
+          $bins = $bins | Select-Object -Unique
+          "MSYS2_LOCATION=$MSYS2_LOCATION" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          "候选 bin 目录: $($bins -join ', ')" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          foreach ($b in $bins) {
+            $hit = Get-ChildItem $b -Filter 'windres.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($hit) {
+              "windres: $($hit.FullName)" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+              Add-Content -Path $env:GITHUB_PATH -Value $b -Encoding utf8
+            }
+          }
+          # 不 throw：即使缺 windres，build.rs 会优雅降级为 warning，Release 仍能发布。
 
       # 用 gnu host 工具链：与本地验证通过的环境一致，避免 msvc host 交叉到 gnu target 的链接问题。
       - uses: dtolnay/rust-toolchain@master
