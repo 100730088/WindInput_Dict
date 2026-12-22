@@ -2443,7 +2443,7 @@ dependencies = [
 
 [[package]]
 name = "windinput-dict"
-version = "1.4.1"
+version = "1.4.3"
 dependencies = [
  "eframe",
  "image",

@@ -183,6 +183,8 @@ pub struct Config {
     /// 行数区间：结果多时到 max、少时收到 min；没写就都跟着 `view_rows`。
     pub view_rows_min: Option<i32>,
     pub view_rows_max: Option<i32>,
+    /// 字根模式实测内容行高（不含分隔线），首帧校准后写回，下次启动直接用来算窗口高度。
+    pub row_height: Option<f32>,
     pub pinyin_path: String,
     /// 几套码表，顺序 = config.toml 里段落的先后顺序（默认三套，可加）。
     pub schemas: Vec<SchemaConfig>,
@@ -272,6 +274,7 @@ impl Default for Config {
             view_rows: VIEW_ROWS_DEFAULT,
             view_rows_min: None,
             view_rows_max: None,
+            row_height: None,
             pinyin_path: def_pinyin(),
             schemas: vec![
                 SchemaConfig::from_key("wubi86"),
@@ -305,18 +308,6 @@ impl Default for Config {
 }
 
 impl Config {
-    /// 配置文件固定在程序所在文件夹，便于随程序一起备份/迁移。
-    pub fn path() -> PathBuf {
-        base_dir().join("config.toml")
-    }
-
-    pub fn load() -> Self {
-        match fs::read_to_string(Self::path()) {
-            Ok(text) => Self::parse(&text),
-            Err(_) => Self::default(),
-        }
-    }
-
     /// 解析配置文件文本（TOML 的扁平子集：`key = 值` 与 `[表名]` 两种行）。
     ///
     /// - 文件顶部（第一个 `[表]` 之前）：`view_rows_min` / `view_rows_max`、`dark_mode`、`always_on_top`、
@@ -578,14 +569,6 @@ impl Config {
         cfg
     }
 
-    pub fn save(&self) -> Result<(), String> {
-        let path = Self::path();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        fs::write(&path, self.to_toml()).map_err(|e| e.to_string())
-    }
-
     /// 序列化成配置文件文本（与 `parse` 互为逆）。
     pub fn to_toml(&self) -> String {
         let mut text = String::from(
@@ -621,6 +604,11 @@ impl Config {
         text.push_str("ui_font = ");
         push_quoted(&mut text, &self.ui_font);
         text.push('\n');
+        if let Some(h) = self.row_height {
+            text.push_str("# 字根模式实测行高（自动校准，勿手改）\nrow_height = ");
+            text.push_str(&fmt_row_height(h));
+            text.push('\n');
+        }
 
         // 汉字列 / 拼音列各自一段：这两个不是码表，只是列宽与显示开关。
         text.push_str("\n# 汉字列：width 列宽（30~400），show 是否显示这一列。\n[hanzi]\n");
@@ -724,14 +712,6 @@ impl Config {
         }
     }
 
-    /// 各套字根字体的真实路径（已把相对路径按程序目录展开）。
-    pub fn font_paths(&self) -> Vec<String> {
-        self.schemas
-            .iter()
-            .map(|s| resolve_path(&s.font_path).to_string_lossy().into_owned())
-            .collect()
-    }
-
     pub fn font_families(&self) -> Vec<String> {
         self.schemas.iter().map(|s| s.font_family.clone()).collect()
     }
@@ -742,6 +722,7 @@ impl Config {
     }
 
     /// 词库名（与 `comments` 一一对应）。
+    #[cfg(test)]
     pub fn comment_names(&self) -> Vec<String> {
         self.comments.iter().map(|c| c.name.clone()).collect()
     }
@@ -776,6 +757,7 @@ fn section_key(sc: &SchemaConfig, index: usize) -> String {
 }
 
 /// 把界面上输入的列宽字符串转成像素值：只认正整数，越界钳一下，非法返回 None。
+#[cfg(test)]
 pub fn normalize_width(raw: &str) -> Option<i32> {
     parse_width(raw)
 }
@@ -821,6 +803,11 @@ fn apply_global_key(cfg: &mut Config, key: &str, raw: &str) -> bool {
         "view_rows_max" => {
             if let Some(n) = parse_view_rows(raw) {
                 cfg.view_rows_max = Some(n);
+            }
+        }
+        "row_height" => {
+            if let Some(h) = parse_row_height(raw) {
+                cfg.row_height = Some(h);
             }
         }
         "pinyin_path" => {
@@ -905,6 +892,20 @@ fn parse_font_size(raw: &str) -> Option<f32> {
         return None;
     }
     Some(v.clamp(DICT_FONT_SIZE_MIN, DICT_FONT_SIZE_MAX))
+}
+
+fn parse_row_height(raw: &str) -> Option<f32> {
+    let v: f32 = raw.trim().trim_matches(['\'', '"']).parse().ok()?;
+    if !v.is_finite() || v <= 0.0 {
+        return None;
+    }
+    Some(v.clamp(8.0, 240.0))
+}
+
+/// 行高缓存保留两位小数并去掉尾零，保证读回来后与实测值的误差小于 0.01。
+fn fmt_row_height(v: f32) -> String {
+    let s = format!("{v:.2}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 /// 写回 toml 用：整数就不带小数点（`15` 而不是 `15.0`），小数保留一位。
@@ -1213,7 +1214,6 @@ font_family = '字根06'
         assert_eq!((back.view_rows_min, back.view_rows_max), (Some(4), Some(6)));
     }
 
-    #[test]
     /// 置顶状态要能写进去、也能读回来；老配置没这个键就用默认值（开）。
     #[test]
     fn always_on_top_round_trips() {
@@ -1225,6 +1225,21 @@ font_family = '字根06'
         assert!(!Config::parse(&text).always_on_top);
         // 老配置里没有这个键 → 保持默认（开）。
         assert!(Config::parse("dark_mode = false\n").always_on_top);
+    }
+
+    #[test]
+    fn row_height_is_optional_and_round_trips() {
+        assert_eq!(Config::default().row_height, None);
+        assert_eq!(Config::parse("").row_height, None);
+        assert_eq!(Config::parse("row_height = 48.5\n").row_height, Some(48.5));
+        assert_eq!(Config::parse("row_height = bad\n").row_height, None);
+
+        let mut c = Config::default();
+        c.row_height = Some(51.25);
+        let text = c.to_toml();
+        assert!(text.contains("row_height = 51.25"), "{text}");
+        assert_eq!(Config::parse(&text).row_height, Some(51.25));
+        assert!(Config::default().to_toml().lines().all(|l| !l.starts_with("row_height")));
     }
 
     /// 列宽上限放到 2000：400 已经卡不住注释这种长释义了。
@@ -1255,6 +1270,7 @@ font_family = '字根06'
         assert_eq!(c.dict_text_width, 1200);
     }
 
+    #[test]
     fn hanzi_and_pinyin_have_their_own_sections() {
         let mut c = Config::default();
         c.hanzi_width = 94;

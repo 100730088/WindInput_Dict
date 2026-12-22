@@ -274,11 +274,11 @@ WindInput_Dict/
 打 `v*` 标签推送后，GitHub Actions 会自动构建、打包 `Releases/` 并发布到 Release：
 
 ```bash
-git tag v1.4.2
-git push origin v1.4.2
+git tag v1.4.3
+git push origin v1.4.3
 ```
 
-CI 用 msys2 装 `windres` + `gcc`，产物为 `WindInput_Dict_v1.4.2.zip`（根目录 exe + config.toml + data/）。也可本地打包：`cargo build --release` 后把 `target/release/WindInput_Dict.exe` 拷进 `Releases/`，压缩整个目录即可。
+CI 用 msys2 装 `windres` + `gcc`，产物为 `WindInput_Dict_v1.4.3.zip`（根目录 exe + config.toml + data/）。也可本地打包：`cargo build --release` 后把 `target/release/WindInput_Dict.exe` 拷进 `Releases/`，压缩整个目录即可。
 
 ## 已知限制
 

@@ -31,9 +31,6 @@ use engine::{Engine, ResultRow};
 const PAD_X: f32 = 8.0;
 /// 右内边距：0 = 最后一列直接顶到窗口右边（左边仍留 `PAD_X`）。
 const PAD_R: f32 = 0.0;
-/// 汉字/拼音列默认宽度（反查设置里可改，落在 config.toml 的 hanzi_width / pinyin_width）。
-const HANZI_W_DEFAULT: i32 = config::HANZI_WIDTH_DEFAULT;
-const PINYIN_W_DEFAULT: i32 = config::PINYIN_WIDTH_DEFAULT;
 /// 汉字/拼音块与码表列之间的间距：0 = 紧贴（拼音列右边就是五笔列）。
 const GAP_W: f32 = 0.0;
 /// 标题栏高度：搜索框 28 高，上下各留 3px。
@@ -59,11 +56,9 @@ const FIELD_LABEL_W: f32 = 104.0;
 const FIELD_H: f32 = 26.0;
 const BROWSE_W: f32 = 56.0;
 
-/// 结果列表字号：汉字 19 → 18，拼音 13。
-const HANZI_SIZE: f32 = 19.0;
+/// 结果列表字号：汉字/拼音由「反查设置」决定（见 `App::hanzi_size` / `pinyin_size`）。
 /// 汉字下面那行 U+XXXX：12 → 11（比汉字小一档，够看就行）。
 const UNICODE_SIZE: f32 = 12.0;
-const PINYIN_SIZE: f32 = 14.0;
 const CODE_SIZE: f32 = 16.0;
 const ROOTS_SIZE: f32 = 18.0;
 /// 界面文字（搜索框、菜单、设置窗）：上一版 13 / 11.5，本版 +1。
@@ -120,9 +115,6 @@ const DICT_TEXT_DEFAULT_W: f32 = 380.0;
 /// 注释模式一条结果里最多显示几份词库的释义（多了就滚动/翻页看）。
 const DICT_MAX_FROM: usize = 6;
 
-/// 启动位置：水平居中，竖直中心再往下 屏高 × 这个比例。
-const START_Y_BIAS: f32 = 0.10;
-
 const UI_SETTINGS_W: f32 = 330.0;
 /// 设置窗摆放时至少离屏幕上沿这么远（不是坐标，是留边）。
 const DIALOG_EDGE: f32 = 32.0;
@@ -133,14 +125,10 @@ const CUSTOM_FONT_ROW_H: f32 = 46.0;
 const PATH_W: f32 = 700.0;
 /// 「注释设置」窗：内容比「反查设置」少，窗口也小一些。
 const DICT_SET_W: f32 = 700.0;
-/// 「注释设置」窗的高度由内容决定（见 `dict_settings_height`），这里只留一个兜底值。
-const DICT_SET_H: f32 = 560.0;
 /// 卡片之间的竖直间距（与卡片区内 `item_spacing.y` 一致）。
 const CARD_GAP: f32 = 6.0;
 /// 卡片区高度 = 正好放下三张词库卡片（多出来的在里面滚）。
 const DICT_CARDS_VISIBLE: f32 = 3.0;
-/// 汉字多了「列宽 / 显示」一行，窗口再高一点（760 还在 1080 屏内）。
-const PATH_H: f32 = 760.0;
 /// 帮助窗：只讲怎么用，正文按小节排，内容超出就滚动（不放宽窗口）。
 const HELP_W: f32 = 528.0;
 const HELP_H: f32 = 556.0;
@@ -540,13 +528,6 @@ fn parse_mode_word(w: &str) -> Option<Mode> {
     }
 }
 
-/// 居中偏下的启动位置。`mon`（显示器尺寸）与 `want`（窗口尺寸）都是 egui point 单位。
-fn centered_start(mon: egui::Vec2, want: egui::Vec2) -> egui::Pos2 {
-    let x = ((mon.x - want.x) * 0.5).max(0.0);
-    let y = (((mon.y - want.y) * 0.5) + mon.y * START_Y_BIAS).max(0.0);
-    egui::pos2(x, y)
-}
-
 /// 界面设置窗「卡片」的高度：标题 + 上下内边距 + 字体行 + 分隔线 + 两行行数 + 底部按钮。
 /// 以前是写死的 222，改成一格一格加起来：以后动 `FIELD_H`、加一行，高度自己跟着走。
 fn ui_settings_card_h() -> f32 {
@@ -597,32 +578,14 @@ fn dialog_pos_from(main: egui::Rect, size: egui::Vec2) -> egui::Pos2 {
 /// 启动时拿主屏尺寸（换算成 egui point）。窗口创建时就要用，
 /// 等第一帧从 `viewport().monitor_size` 拿已经晚了——会先在左上角闪一下。
 #[cfg(windows)]
-fn startup_monitor_size() -> Option<egui::Vec2> {
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn GetSystemMetrics(index: i32) -> i32;
-        fn GetDpiForSystem() -> u32;
-    }
-    const SM_CXSCREEN: i32 = 0;
-    const SM_CYSCREEN: i32 = 1;
-    let dpi = unsafe { GetDpiForSystem() };
-    let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
-    let w = unsafe { GetSystemMetrics(SM_CXSCREEN) } as f32;
-    let h = unsafe { GetSystemMetrics(SM_CYSCREEN) } as f32;
-    if w <= 0.0 || h <= 0.0 {
-        return None;
-    }
-    Some(egui::vec2(w / scale, h / scale))
-}
-
-#[cfg(not(windows))]
-fn startup_monitor_size() -> Option<egui::Vec2> {
-    None
-}
-
 fn main() -> eframe::Result<()> {
+    let boot_at = std::time::Instant::now();
+    let wid_time = std::env::var_os("WID_TIME").is_some();
     let raw = read_raw();
     let cfg = resolved(&raw);
+    if wid_time {
+        eprintln!("[TIME] 配置解析 = {:?}", boot_at.elapsed());
+    }
     let cols = Columns::from_config(&cfg);
     // 行数区间：配置文件里没写 min/max 就都跟着 view_rows 走。
     let lo = cfg.view_rows_min.unwrap_or(cfg.view_rows).clamp(1, 10);
@@ -636,8 +599,7 @@ fn main() -> eframe::Result<()> {
     };
     let dark = raw.dark_mode;
 
-    // 启动位置在窗口创建时就定好（Win32 提前算），第一帧只做兜底校准。
-    // 若放到第一帧的 place_start() 里发 OuterPosition，会先在左上角闪一下。
+    // 窗口在创建时由 eframe 整窗居中（NativeOptions::centered）。
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     // 用 --mode dict 启动时窗口按注释模式算（更宽、行更高）。
@@ -655,18 +617,25 @@ fn main() -> eframe::Result<()> {
         } else {
             (cfg.dict_text_width as f32).clamp(config::FRONT_WIDTH_MIN as f32, config::FRONT_WIDTH_MAX as f32)
         };
-        egui::vec2(PAD_X + word_w + text_w + DICT_PAD_X, dict_window_height(1))
+        egui::vec2(
+            PAD_X + word_w + text_w + DICT_PAD_X,
+            dict_window_height(rows.min(DICT_MAX_ROWS)),
+        )
     } else {
-        egui::vec2(cols.window_width(), window_height(rows, cfg.hanzi_size + GLYPH_GAP + LINE_H))
+        let hanzi = cfg
+            .hanzi_size
+            .clamp(config::DICT_FONT_SIZE_MIN, config::DICT_FONT_SIZE_MAX);
+        let pitch = cfg
+            .row_height
+            .map(|h| h + LINE_H)
+            .unwrap_or(hanzi + GLYPH_GAP + LINE_H);
+        egui::vec2(cols.window_width(), window_height(rows, pitch))
     };
-    let start_pos = startup_monitor_size().map(|mon| centered_start(mon, want_size));
-    let mut viewport = egui::ViewportBuilder::default()
+    let viewport = egui::ViewportBuilder::default()
         .with_inner_size([want_size.x, want_size.y])
         .with_decorations(false);
-    if let Some(p) = start_pos {
-        viewport = viewport.with_position(p);
-    }
     let options = eframe::NativeOptions {
+        centered: true,
         viewport: viewport
             // 透明 + 自绘圆角底：圆角外面就是桌面，2px 圆角才真圆（同 WindInput_Symbol）。
             // 顶上那 1px 深色非客户区由 `win_edge` 接管 WM_NCCALCSIZE 去掉。
@@ -688,24 +657,53 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
+    // 字体读取和引擎解析都提前到创建窗口之前，与窗口/GL 初始化并行；
+    // 首帧不用再等磁盘，码表通常也在首帧就绪。
+    let (font_tx, font_rx) = std::sync::mpsc::channel();
+    {
+        let cfg_bg = cfg.clone();
+        let ui_font_bg = ui_font.clone();
+        std::thread::spawn(move || {
+            let t = std::time::Instant::now();
+            let prepared = fonts::prepare(&cfg_bg, &ui_font_bg);
+            if wid_time {
+                eprintln!("[TIME] fonts::prepare(后台) = {:?}", t.elapsed());
+            }
+            let _ = font_tx.send(prepared);
+        });
+    }
+    let (engine_tx, engine_rx) = std::sync::mpsc::channel();
+    {
+        let cfg_bg = cfg.clone();
+        let with_comments = boot_mode == Mode::Dict;
+        std::thread::spawn(move || {
+            let t = std::time::Instant::now();
+            let engine = if with_comments {
+                Engine::load_with_comments(&cfg_bg)
+            } else {
+                Engine::load(&cfg_bg)
+            };
+            if wid_time {
+                eprintln!(
+                    "[TIME] Engine::load(后台, 含注释={with_comments}) = {:?}",
+                    t.elapsed()
+                );
+            }
+            let _ = engine_tx.send(engine);
+        });
+    }
+
     eframe::run_native(
         "WindInput_Dict",
         options,
         Box::new(move |cc| {
-            fonts::install(&cc.egui_ctx, &cfg, &ui_font);
-            // 引擎数据放后台线程加载（3~4 百毫秒：三套码表 + 拼音 + 3.7MB 注释词库）。
-            // 窗口先出来，第一帧就能看见界面，数据到了再填——比「白等」体感好得多。
-            let (tx, rx) = std::sync::mpsc::channel();
-            {
-                let cfg_bg = cfg.clone();
-                let t_eng = std::time::Instant::now();
-                std::thread::spawn(move || {
-                    let engine = Engine::load(&cfg_bg);
-                    if std::env::var("WID_TIME").is_ok() {
-                        eprintln!("[TIME] Engine::load(后台) = {:?}", t_eng.elapsed());
-                    }
-                    let _ = tx.send(engine);
-                });
+            let t_fonts = std::time::Instant::now();
+            let prepared = font_rx
+                .recv()
+                .unwrap_or_else(|_| fonts::prepare(&cfg, &ui_font));
+            fonts::install_prepared(&cc.egui_ctx, prepared);
+            if wid_time {
+                eprintln!("[TIME] 首帧字体安装(含等待) = {:?}", t_fonts.elapsed());
             }
             let (font_draft0, font_custom0, font_path0) = split_ui_font(&ui_font);
             let path_draft = PathDraft::from(&raw, &cols);
@@ -719,7 +717,12 @@ fn main() -> eframe::Result<()> {
                 cfg_path: config_path(),
                 cols,
                 engine: None,
-                engine_rx: Some(rx),
+                engine_rx: Some(engine_rx),
+                comments_rx: None,
+                wid_time,
+                boot_at,
+                boot_waited: false,
+                timed_first_frame: false,
                 min_rows: lo,
                 max_rows: hi,
                 rows_draft: (lo, hi),
@@ -754,7 +757,6 @@ fn main() -> eframe::Result<()> {
                 path_msg_ok: true,
                 ui_msg: String::new(),
                 last_size: None,
-                placed: false,
                 menu_boost: false,
                 on_top: boot_on_top,
                 mode: boot_mode,
@@ -881,11 +883,17 @@ struct App {
     /// 展开过路径的副本，引擎与字体用。
     cfg: config::Config,
     cfg_path: PathBuf,
-    /// 引擎数据。启动时在**后台线程**加载，加载完之前是 `None`：
-    /// 窗口先显示出来（列表空着），数据到了再填——约 300ms，用户看到的就是正常的空列表。
+    /// 引擎数据。创建窗口前就在**后台线程**开始加载；首帧绘制前会等它就绪，
+    /// 因此窗口首次出现时已经带着首批结果。
     engine: Option<Engine>,
     /// 后台加载线程的接收端，取到 Some 就换进 `engine` 并置空。
     engine_rx: Option<std::sync::mpsc::Receiver<Engine>>,
+    /// 注释词库的后台加载接收端（首次切到注释模式时启动）。
+    comments_rx: Option<std::sync::mpsc::Receiver<engine::LoadedComments>>,
+    wid_time: bool,
+    boot_at: std::time::Instant,
+    boot_waited: bool,
+    timed_first_frame: bool,
     cols: Columns,
     /// 列表行数区间：结果多时到 max，少时收到 min。
     min_rows: i32,
@@ -941,8 +949,6 @@ struct App {
     ui_msg: String,
     /// 上一次发给系统的窗口尺寸，变了才发 InnerSize。
     last_size: Option<Vec2>,
-    /// 启动定位只做一次（第一帧拿到显示器尺寸后才摆位置）。
-    placed: bool,
     /// 菜单展开期间临时把行数撑到 3 行：否则 1 行的小窗装不下菜单（下沿被窗口裁掉）。
     menu_boost: bool,
     /// 是否置顶（标题栏右二的图钉键），默认置顶，启动时 builder 里也是 AlwaysOnTop。
@@ -980,19 +986,60 @@ struct EngineDictRow {
     measured_w: f32,
 }
 
-/// 一条释义的来源块（界面侧，已算好高度）。
-#[derive(Clone, Debug, Default)]
-struct DictBlock {
-    from: String,
-    text: String,
-    /// 这块需要多高（含标签行）。
-    height: f32,
-}
-
 impl App {
+    /// 首帧绘制前等引擎就绪并算出首批结果；窗口此时还没显示，所以出现时已带内容。
+    fn wait_initial_engine(&mut self) {
+        let Some(rx) = self.engine_rx.take() else {
+            return;
+        };
+        let t = std::time::Instant::now();
+        match rx.recv() {
+            Ok(engine) => {
+                self.engine = Some(engine);
+                if self.wid_time {
+                    eprintln!(
+                        "[TIME] 首帧等待引擎 = {:?}，启动后 {:?}",
+                        t.elapsed(),
+                        self.boot_at.elapsed()
+                    );
+                }
+                self.search();
+            }
+            Err(_) => {
+                if self.wid_time {
+                    eprintln!("[TIME] 首帧等待引擎：后台线程已断开");
+                }
+            }
+        }
+    }
+
+    /// 把实测行高校准进配置：下次启动直接按它创建窗口，避免首帧再改高。
+    fn calibrate_row_height(&mut self) {
+        let actual = self.row_h();
+        let cached = self.persisted.row_height;
+        if cached.is_some_and(|h| (h - actual).abs() < 0.01) {
+            self.raw.row_height = cached;
+            return;
+        }
+        self.raw.row_height = Some(actual);
+        self.persisted.row_height = Some(actual);
+        match std::fs::write(&self.cfg_path, self.persisted.to_toml()) {
+            Ok(()) => {
+                if self.wid_time {
+                    eprintln!("[TIME] 行高校准写回 = {actual:.2}");
+                }
+            }
+            Err(e) => {
+                if self.wid_time {
+                    eprintln!("[TIME] 行高校准写回失败：{e}");
+                }
+            }
+        }
+    }
+
     /// 每帧看一眼后台加载线程：数据到了就换进来、重查一次。
     ///
-    /// 没到之前界面照样能画，列表就是空的（数据约 300ms 到，来不及也不需要提示）。
+    /// 首帧已经同步等过引擎；这里只作为后续兜底。
     fn poll_engine(&mut self, ctx: &egui::Context) {
         let Some(rx) = self.engine_rx.as_ref() else {
             return;
@@ -1001,6 +1048,9 @@ impl App {
             Ok(engine) => {
                 self.engine = Some(engine);
                 self.engine_rx = None;
+                if self.wid_time {
+                    eprintln!("[TIME] 引擎可用 = {:?}", self.boot_at.elapsed());
+                }
                 self.search();
                 ctx.request_repaint();
             }
@@ -1013,6 +1063,62 @@ impl App {
                 self.engine_rx = None;
             }
         }
+    }
+
+    /// 注释词库后台加载完成后挂到引擎上，并刷新注释模式的命中行。
+    fn poll_comments(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.comments_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(batch) => {
+                self.comments_rx = None;
+                if let Some(engine) = self.engine.as_mut() {
+                    engine.attach_comments(batch);
+                }
+                if self.wid_time {
+                    eprintln!("[TIME] 注释词库可用 = {:?}", self.boot_at.elapsed());
+                }
+                if self.mode == Mode::Dict {
+                    self.refresh_dict_rows();
+                    self.scroll = 0.0;
+                }
+                ctx.request_repaint();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.comments_rx = None;
+            }
+        }
+    }
+
+    fn comments_loaded(&self) -> bool {
+        self.engine.as_ref().is_some_and(|e| e.comments_loaded())
+    }
+
+    fn start_comments_load(&mut self) {
+        if self.comments_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cfg = self.cfg.clone();
+        let wid_time = self.wid_time;
+        let boot_at = self.boot_at;
+        std::thread::spawn(move || {
+            let t = std::time::Instant::now();
+            let batch = Engine::parse_comments(&cfg);
+            if wid_time {
+                eprintln!(
+                    "[TIME] Engine::parse_comments(后台) = {:?}，启动后 {:?}",
+                    t.elapsed(),
+                    boot_at.elapsed()
+                );
+            }
+            let _ = tx.send(batch);
+        });
+        self.comments_rx = Some(rx);
     }
 
     fn search(&mut self) {
@@ -1035,17 +1141,16 @@ impl App {
         self.scroll = 0.0;
     }
 
-    /// 重算注释模式的命中行；词库还没读就先读（约 180ms，只发生一次）。
+    /// 重算注释模式的命中行；词库还没读就启动后台加载，先返回空列表。
     fn refresh_dict_rows(&mut self) {
         if self.engine.is_none() {
             self.dict_rows.clear();
             return;
         }
-        // 首次进来读注释词库（可能耗时，但只在切到注释模式时发生一次）。
-        if let Some(engine) = self.engine.as_mut() {
-            if !engine.comments_loaded() {
-                engine.load_comments(&self.cfg);
-            }
+        if !self.comments_loaded() {
+            self.dict_rows.clear();
+            self.start_comments_load();
+            return;
         }
         let query = self.query.clone();
         let match_mode = self.raw.dict_match;
@@ -1072,7 +1177,7 @@ impl App {
             Mode::Roots => Mode::Dict,
             Mode::Dict => Mode::Roots,
         };
-        // 从字根切到注释：这时才去读注释词库、算命中（约 180ms，只发生一次）。
+        // 从字根切到注释：注释词库在后台读（只发生一次），读完自动刷新。
         // 切回字根不重算（`dict_rows` 留着，下次切回来还是对的）。
         if self.mode == Mode::Dict {
             self.refresh_dict_rows();
@@ -1111,16 +1216,6 @@ impl App {
             self.dict_rows.len()
         } else {
             self.results.len()
-        }
-    }
-
-    /// 当前模式下单行步进（行高 + 分隔线）。字根模式行高统一，用它；
-    /// 注释模式每行高度不同，用 `dict_offsets()` 拿累计位置。
-    fn pitch(&self) -> f32 {
-        if self.mode == Mode::Dict {
-            DICT_ROW_MIN_H + LINE_H
-        } else {
-            self.pitch_rows()
         }
     }
 
@@ -1169,53 +1264,6 @@ impl App {
             return 1;
         }
         (self.rows().max(1) as usize).min(total)
-    }
-
-    /// 把 `scroll` 吸附到某行的顶部：视口里永远是完整的行，不会露半行。
-    ///
-    /// 选「离当前位置最近的那一行边界」，滚轮滚一格跨好几行时也不会跳错。
-    fn snap_dict_scroll(&mut self) {
-        if self.mode != Mode::Dict {
-            return;
-        }
-        let offs = self.dict_offsets();
-        if offs.len() < 2 {
-            self.scroll = 0.0;
-            return;
-        }
-        let max = self.max_scroll();
-        let target = self.scroll.clamp(0.0, max);
-        // 找最接近 target 的行边界（offs 里最后一个不超过 max 的区间内）。
-        let mut best = 0.0f32;
-        let mut best_d = f32::MAX;
-        for &o in offs.iter() {
-            if o > max + 0.001 {
-                break;
-            }
-            let d = (o - target).abs();
-            if d < best_d {
-                best_d = d;
-                best = o;
-            }
-        }
-        self.scroll = best;
-    }
-
-    /// 注释模式一屏能装下几条（视口内完整露出的行数，至少 1）。
-    fn dict_rows_on_screen(&self) -> usize {
-        let vh = self.dict_viewport_h();
-        let offs = self.dict_offsets();
-        let mut n = 0usize;
-        for i in 0..self.dict_rows.len() {
-            if offs[i + 1] <= self.scroll {
-                continue;
-            }
-            if offs[i] - self.scroll >= vh - 0.5 {
-                break;
-            }
-            n = i + 1;
-        }
-        n.max(1).min(self.dict_rows.len())
     }
 
     /// 注释模式「关键字」列宽（按 config.toml 的 `keyword_width`）。
@@ -1302,15 +1350,6 @@ impl App {
         }
     }
 
-    fn viewport_height(&self) -> f32 {
-        self.page_step()
-    }
-
-    fn pages(&self) -> usize {
-        let total = self.content_height();
-        ((total / self.page_step()).ceil() as usize).max(1)
-    }
-
     /// 当前页码。标题栏的页码胶囊已换成置顶键，这里暂时没有调用点，
     /// 留着是因为窗口高度/翻页提示以后还会用到。
     #[allow(dead_code)]
@@ -1374,22 +1413,6 @@ impl App {
                 .max(window_height(MENU_MIN_ROWS, self.pitch_rows()));
         }
         h
-    }
-
-    /// 启动摆位兜底：窗口在 `main()` 里已按 Win32 算好的位置创建（见 `with_position`），
-    /// 这里只在创建时未能拿到显示器尺寸的情况下补一次。正常路径下位置已经对了。
-    fn place_start(&mut self, ctx: &egui::Context) {
-        if self.placed {
-            return;
-        }
-        let mon = ctx.input(|i| i.viewport().monitor_size);
-        let Some(mon) = mon else {
-            return;
-        };
-        let want = vec2(self.window_width(), self.window_height_for(self.rows()));
-        let p = centered_start(mon, want);
-        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(p));
-        self.placed = true;
     }
 
     /// 滚轮一格 = 一整页。
@@ -1573,13 +1596,13 @@ impl App {
         );
 
         // 拖动区先注册，后面的控件压在它上面才拿得到点击。
-        let drag = ui.interact(bar, egui::Id::new("title_drag"), Sense::drag());
+        let drag = ui.interact(bar, egui::Id::unique("title_drag"), Sense::drag());
         if drag.drag_started() {
             ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
         }
 
         // 菜单键：三根线。悬停叠层按主题走（深色加白、浅色加黑）。
-        let menu = ui.interact(menu_rect, egui::Id::new("title_menu"), Sense::click());
+        let menu = ui.interact(menu_rect, egui::Id::unique("title_menu"), Sense::click());
         // `Popup::menu` 的弹层 id 是「控件 id + popup」，不是控件 id 本身。
         let popup_id = egui::Popup::default_response_id(&menu);
         let menu_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
@@ -1659,7 +1682,7 @@ impl App {
         self.top_button(ui, &painter, top_rect);
 
         // 关闭键：×，悬停铺 danger 红底（Dict 色板里的红，Symbol 的红 ❌ 同一个意思）。
-        let close = ui.interact(close_rect, egui::Id::new("title_close"), Sense::click());
+        let close = ui.interact(close_rect, egui::Id::unique("title_close"), Sense::click());
         if close.hovered() {
             painter.rect_filled(close_rect, CornerRadius::same(5), p.danger);
         }
@@ -1678,7 +1701,7 @@ impl App {
     /// 文字由 `frame(false)` 的 TextEdit 画，跟 Symbol 一致。
     fn search_box(&mut self, ui: &mut egui::Ui, painter: &egui::Painter, rect: egui::Rect) {
         let p = pal(self.dark);
-        let edit_id = egui::Id::new("search_edit");
+        let edit_id = egui::Id::unique("search_edit");
         let focused = ui.memory(|m| m.has_focus(edit_id));
         let stroke = if focused { p.accent } else { p.border };
         painter.rect(
@@ -1693,7 +1716,7 @@ impl App {
         // 命中区放宽到 24×24（视觉上仍是小图标），点一下切模式。
         let icon_rect =
             egui::Rect::from_center_size(pos2(rect.left() + 13.0, rect.center().y), vec2(24.0, 24.0));
-        let icon = ui.interact(icon_rect, egui::Id::new("mode_toggle"), Sense::click());
+        let icon = ui.interact(icon_rect, egui::Id::unique("mode_toggle"), Sense::click());
         let icon_col = if icon.hovered() { p.text } else { p.muted };
         if icon.hovered() {
             painter.rect_filled(icon_rect, CornerRadius::same(5), title_hover(self.dark));
@@ -1750,7 +1773,7 @@ impl App {
                     })
                     .color(p.muted))
                     .font(FontId::proportional(SEARCH_SIZE))
-                    .vertical_align(Align::Center),
+                    .align(Align2::LEFT_CENTER),
             );
             changed = resp.changed();
             if self.need_focus {
@@ -1769,7 +1792,7 @@ impl App {
 
         if has_clear {
             let cr = egui::Rect::from_center_size(pos2(rect.right() - 12.0, rect.center().y), vec2(14.0, 14.0));
-            let cresp = ui.interact(cr, egui::Id::new("search_clear"), Sense::click());
+            let cresp = ui.interact(cr, egui::Id::unique("search_clear"), Sense::click());
             if cresp.hovered() {
                 painter.circle_filled(cr.center(), 7.0, Color32::from_white_alpha(18));
             }
@@ -1798,7 +1821,7 @@ impl App {
     fn top_button(&mut self, ui: &mut egui::Ui, painter: &egui::Painter, rect: egui::Rect) {
         let p = pal(self.dark);
         let on = self.on_top;
-        let resp = ui.interact(rect, egui::Id::new("title_top"), Sense::click());
+        let resp = ui.interact(rect, egui::Id::unique("title_top"), Sense::click());
         if on && !self.dark {
             // 浅色主题：accent 淡底，标出「已置顶」。
             painter.rect_filled(rect, CornerRadius::same(5), accent_soft(self.dark));
@@ -1951,7 +1974,7 @@ impl App {
             let row = &self.results[i];
             let y = rect.top() + i as f32 * pitch - self.scroll;
             let r = egui::Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), row_h));
-            let resp = ui.interact(r, egui::Id::new(("row", i)), Sense::click());
+            let resp = ui.interact(r, egui::Id::unique(("row", i)), Sense::click());
             if resp.hovered() {
                 painter.rect_filled(r, 0.0, hover);
             }
@@ -2113,7 +2136,7 @@ impl App {
             if r.bottom() < rect.top() || r.top() > rect.bottom() {
                 continue;
             }
-            let resp = ui.interact(r, egui::Id::new(("dict_row", i)), Sense::click());
+            let resp = ui.interact(r, egui::Id::unique(("dict_row", i)), Sense::click());
             if resp.hovered() {
                 painter.rect_filled(r, 0.0, hover);
             }
@@ -2597,7 +2620,7 @@ impl App {
                     UiBuilder::new().max_rect(fixed_rect).layout(Layout::top_down(Align::Min)),
                 );
                 top_ui.spacing_mut().item_spacing = vec2(0.0, 6.0);
-                let mut cards_top = fixed_rect.top();
+                let cards_top;
                 {
                     let ui = &mut top_ui;
                     match_mode_row(ui, "匹配方式：", &mut self.path_draft.match_mode);
@@ -2935,7 +2958,7 @@ impl App {
                 let mut top_ui = ui.new_child(
                     UiBuilder::new().max_rect(fixed_rect).layout(Layout::top_down(Align::Min)),
                 );
-                let mut title_end = fixed_rect.top();
+                let title_end;
                 top_ui.spacing_mut().item_spacing = vec2(0.0, 6.0);
                 {
                     let ui = &mut top_ui;
@@ -3270,7 +3293,12 @@ impl App {
         self.cfg = resolved(&self.raw);
         self.cols = Columns::from_config(&self.cfg);
         fonts::install(ctx, &self.cfg, &self.ui_font);
-        self.engine = Some(Engine::load(&self.cfg));
+        self.comments_rx = None;
+        self.engine = Some(if self.mode == Mode::Dict {
+            Engine::load_with_comments(&self.cfg)
+        } else {
+            Engine::load(&self.cfg)
+        });
         self.search();
         Ok(())
     }
@@ -3552,7 +3580,12 @@ impl App {
         // 草稿按落盘后的配置重排：删掉的条目不会留在窗口里、空路径的也被剔除。
         self.path_draft = PathDraft::from(&self.raw, &self.cols);
         fonts::install(ctx, &self.cfg, &self.ui_font);
-        self.engine = Some(Engine::load(&self.cfg));
+        self.comments_rx = None;
+        self.engine = Some(if self.mode == Mode::Dict {
+            Engine::load_with_comments(&self.cfg)
+        } else {
+            Engine::load(&self.cfg)
+        });
         self.search();
         Ok(())
     }
@@ -3600,11 +3633,11 @@ fn dialog_shell_in(
         egui::Rect::from_center_size(pos2(bar.right() - 17.0, bar.center().y), vec2(24.0, 22.0));
 
     // 拖动区先注册，✕ 后注册才抢得过它。
-    let drag = ui.interact(bar, egui::Id::new(("dialog_drag", title)), Sense::drag());
+    let drag = ui.interact(bar, egui::Id::unique(("dialog_drag", title)), Sense::drag());
     if drag.drag_started() {
         ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
     }
-    let close = ui.interact(close_rect, egui::Id::new(("dialog_close", title)), Sense::click());
+    let close = ui.interact(close_rect, egui::Id::unique(("dialog_close", title)), Sense::click());
     if close.hovered() {
         painter.rect_filled(close_rect, CornerRadius::same(4), p.danger);
     }
@@ -3882,8 +3915,8 @@ fn stepper(
     );
     let prev_r = egui::Rect::from_center_size(pos2(rect.left() + 15.0, rect.center().y), vec2(20.0, 20.0));
     let next_r = egui::Rect::from_center_size(pos2(rect.right() - 15.0, rect.center().y), vec2(20.0, 20.0));
-    let prev = ui.interact(prev_r, egui::Id::new((name, "prev")), Sense::click());
-    let next = ui.interact(next_r, egui::Id::new((name, "next")), Sense::click());
+    let prev = ui.interact(prev_r, egui::Id::unique((name, "prev")), Sense::click());
+    let next = ui.interact(next_r, egui::Id::unique((name, "next")), Sense::click());
     let prev_on = *value > *range.start();
     let next_on = *value < *range.end();
     if prev_on && prev.hovered() {
@@ -3919,15 +3952,25 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if !self.boot_waited {
+            self.boot_waited = true;
+            self.wait_initial_engine();
+        }
+        if !self.timed_first_frame {
+            self.timed_first_frame = true;
+            if self.wid_time {
+                eprintln!("[TIME] 首帧开始 = {:?}", self.boot_at.elapsed());
+            }
+        }
         self.apply_look(&ctx);
         self.poll_engine(&ctx);
+        self.poll_comments(&ctx);
         self.handle_wheel(&ctx);
         self.handle_keys(&ctx);
         self.sync_window_size(&ctx);
         // 去掉无边框窗顶部那 1px 非客户区（只做一次，之后是空转的原子读）。
         #[cfg(windows)]
         win_edge::fix_top_edge(win_edge::Win::Main);
-        self.place_start(&ctx);
 
         let full = ui.max_rect();
         let p = pal(self.dark);
@@ -3948,6 +3991,7 @@ impl eframe::App for App {
         if self.mode == Mode::Dict {
             self.sync_window_size(&ctx);
         }
+        self.calibrate_row_height();
 
         // 一圈 1px 细边压在最上层：2px 圆角靠它才看得出来。
         ui.painter().rect_stroke(

@@ -152,7 +152,8 @@ fn resolve_ui_font(spec: &str) -> (String, Option<Vec<u8>>) {
     }
 }
 
-pub fn install(ctx: &Context, cfg: &Config, ui_font: &str) {
+/// 在后台线程选字体、读文件并组装字体定义；不碰 egui 上下文，可以和创建窗口并行。
+pub fn prepare(cfg: &Config, ui_font: &str) -> FontDefinitions {
     let mut fd = FontDefinitions::default();
 
     // 关掉了 eframe 的 default_fonts（省 660KB，内置那几套字体我们一个都用不上），
@@ -225,7 +226,17 @@ pub fn install(ctx: &Context, cfg: &Config, ui_font: &str) {
             .insert(FontFamily::Name(Arc::from(key.as_str())), chain);
     }
 
+    fd
+}
+
+/// 把后台准备好的字体定义装进 egui（只在 UI 线程调用）。
+pub fn install_prepared(ctx: &Context, fd: FontDefinitions) {
     ctx.set_fonts(fd);
+}
+
+/// 同步准备并安装（改字体/改配置后的重载用）。
+pub fn install(ctx: &Context, cfg: &Config, ui_font: &str) {
+    install_prepared(ctx, prepare(cfg, ui_font));
 }
 
 #[cfg(test)]

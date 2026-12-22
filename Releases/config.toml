@@ -13,6 +13,8 @@ view_rows_max = 3
 dark_mode = true
 always_on_top = true
 ui_font = 'msyh'
+# 字根模式实测行高（自动校准，勿手改）
+row_height = 48
 
 # 汉字列：width 列宽（30~400），show 是否显示这一列。
 [hanzi]

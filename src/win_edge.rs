@@ -111,7 +111,7 @@ pub fn fix_top_edge(win: Win) {
             return;
         }
         SetPropW(hwnd, PROP_NAME.as_ptr(), old);
-        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, wnd_proc as usize as isize);
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, wnd_proc as *const () as usize as isize);
         // 逼一次 WM_NCCALCSIZE，新客户区立刻生效。
         SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_FRAMECHANGED);
         win.done().store(true, Ordering::Relaxed);

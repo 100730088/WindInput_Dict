@@ -74,7 +74,7 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is set by cargo"));
     let ico = out.join("book.ico");
     fs::write(&ico, make_ico(&[16, 32, 48, 64, 128, 256])).expect("write icon");
-    println!("cargo:warning=📚 ico 体积 {} bytes", fs::metadata(&ico).unwrap().len());
+    println!("📚 ico 体积 {} bytes", fs::metadata(&ico).unwrap().len());
 
     let rc = out.join("icon.rc");
     let ico_s = ico.to_string_lossy().replace('\\', "/");

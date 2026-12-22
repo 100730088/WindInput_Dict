@@ -74,49 +74,51 @@ pub struct Engine {
     fonts: Vec<String>,
 }
 
+/// 后台解析好、还没挂到 `Engine` 上的注释词库。
+pub struct LoadedComments {
+    tables: Vec<CommentTable>,
+    errors: Vec<String>,
+}
+
 impl Engine {
     pub fn load(config: &Config) -> Self {
-        let mut errors = Vec::new();
-        // 几套码表由 config.toml 的段落数决定，这里跟着配置走，不写死 3。
-        let mut tables: Vec<SchemaTable> = config
-            .schemas
-            .iter()
-            .map(|_| SchemaTable::default())
-            .collect();
+        Self::load_impl(config, false)
+    }
 
-        for (i, sc) in config.schemas.iter().enumerate() {
-            // 配置里可以写相对路径（`\data\…` 相对程序目录），这里统一展开。
-            let path = crate::config::resolve_path(&sc.spelling_path);
-            match fs::read_to_string(&path) {
-                Ok(text) => {
-                    let table = parse_wubi(&text);
-                    if table.entries == 0 {
-                        errors.push(format!(
-                            "{}：码表为空（{}）",
-                            sc.column_name,
-                            path.display()
-                        ));
-                    }
-                    tables[i] = table;
-                }
-                Err(e) => errors.push(format!("{}：{e}（{}）", sc.column_name, path.display())),
+    /// 连注释词库一起加载（`--mode dict` 启动用），与码表/拼音并发解析。
+    pub fn load_with_comments(config: &Config) -> Self {
+        Self::load_impl(config, true)
+    }
+
+    fn load_impl(config: &Config, with_comments: bool) -> Self {
+        let (tables, pinyin, errors, comments) = std::thread::scope(|scope| {
+            let table_handles: Vec<_> = config
+                .schemas
+                .iter()
+                .map(|sc| scope.spawn(move || load_schema(sc)))
+                .collect();
+            let pinyin_handle = scope.spawn(|| load_pinyin_file(&config.pinyin_path));
+            let comments_handle =
+                with_comments.then(|| scope.spawn(|| Self::parse_comments(config)));
+
+            let mut tables = Vec::with_capacity(table_handles.len());
+            let mut errors = Vec::new();
+            for handle in table_handles {
+                let (table, err) = handle.join().expect("码表加载线程异常");
+                tables.push(table);
+                errors.extend(err);
             }
-        }
+            let (pinyin, err) = pinyin_handle.join().expect("拼音加载线程异常");
+            errors.extend(err);
+            let comments = comments_handle.map(|h| h.join().expect("注释加载线程异常"));
+            (tables, pinyin, errors, comments)
+        });
 
-        let pinyin_path = crate::config::resolve_path(&config.pinyin_path);
-        let pinyin = match fs::read_to_string(&pinyin_path) {
-            Ok(text) => parse_pinyin(&text),
-            Err(e) => {
-                errors.push(format!("拼音码表：{e}（{}）", pinyin_path.display()));
-                HashMap::new()
-            }
-        };
-
-        let mut all_chars = HashSet::new();
+        let mut all_chars = HashSet::with_capacity(pinyin.len());
         for table in &tables {
             all_chars.extend(table.by_char.keys().copied());
         }
-        let mut pinyin_index: HashMap<String, Vec<char>> = HashMap::new();
+        let mut pinyin_index: HashMap<String, Vec<char>> = HashMap::with_capacity(pinyin.len());
         for ch in all_chars {
             if let Some(pys) = pinyin.get(&ch) {
                 for py in pys {
@@ -134,9 +136,7 @@ impl Engine {
             }
         }
 
-        // 注释词库这里**不读**（见 `load_comments`）：它只给注释模式用，
-        // 8.7 万行 yaml 要 180ms。启动时先让反查能出结果，切到注释再读。
-        Self {
+        let mut engine = Self {
             tables,
             comments: Vec::new(),
             comments_loaded: false,
@@ -144,45 +144,53 @@ impl Engine {
             pinyin_index,
             errors,
             fonts: config.font_families(),
+        };
+        if let Some(batch) = comments {
+            engine.attach_comments(batch);
         }
+        engine
     }
 
-    /// 读注释词库（3 份，约 180ms）。启动时不调，第一次进注释模式才调。
-    ///
-    /// 也可以一次性在后台调，`App` 那边决定时机；重复调用是空操作。
+    /// 在后台线程解析全部注释词库（多份之间也并行），不改 `Engine` 状态。
+    pub fn parse_comments(config: &Config) -> LoadedComments {
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = config
+                .comments
+                .iter()
+                .map(|cc| scope.spawn(move || load_comment(cc)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("注释加载线程异常"))
+                .collect()
+        });
+        let mut tables = Vec::with_capacity(results.len());
+        let mut errors = Vec::new();
+        for (table, err) in results {
+            tables.push(table);
+            errors.extend(err);
+        }
+        LoadedComments { tables, errors }
+    }
+
+    /// 挂上后台解析好的注释词库；重复调用是空操作。
+    pub fn attach_comments(&mut self, batch: LoadedComments) {
+        if self.comments_loaded {
+            return;
+        }
+        self.comments = batch.tables;
+        self.errors.extend(batch.errors);
+        self.comments_loaded = true;
+    }
+
+    /// 同步读注释词库（测试用；界面走后台线程）。
+    #[cfg(test)]
     pub fn load_comments(&mut self, config: &Config) {
         if self.comments_loaded {
             return;
         }
-        self.comments_loaded = true;
-        self.comments = config
-            .comments
-            .iter()
-            .map(|cc| {
-                let path = crate::config::resolve_path(&cc.path);
-                let mut table = CommentTable {
-                    name: cc.name.clone(),
-                    show: cc.show,
-                    ..CommentTable::default()
-                };
-                match fs::read_to_string(&path) {
-                    Ok(text) => {
-                        parse_dict_yaml(&text, &mut table);
-                        if table.error.is_empty() && table.entries.is_empty() {
-                            table.error = format!("词库为空（{}）", path.display());
-                        }
-                        if !table.error.is_empty() {
-                            self.errors.push(format!("{}：{}", cc.name, table.error));
-                        }
-                    }
-                    Err(e) => {
-                        table.error = format!("读取失败：{e}（{}）", path.display());
-                        self.errors.push(format!("{}：{e}（{}）", cc.name, path.display()));
-                    }
-                }
-                table
-            })
-            .collect();
+        let batch = Self::parse_comments(config);
+        self.attach_comments(batch);
     }
 
     /// 注释词库是否已读入。
@@ -484,6 +492,7 @@ impl HitRank {
     ///
     /// 全部按小写比较（`APPLE` 也能查到 `Apple`）。调用方若已持有小写串，
     /// 直接走 `of_lower` 省掉这里的两次分配。
+    #[cfg(test)]
     pub fn of(word: &str, query: &str) -> Option<Self> {
         let w = word.to_lowercase();
         let q = query.to_lowercase();
@@ -521,6 +530,7 @@ impl HitRank {
     }
 
     /// 按用户选的模式判定：`Exact` 只认完全一致、`Prefix` 认精确与开头、`Fuzzy` 全认。
+    #[cfg(test)]
     pub fn matches(mode: crate::config::MatchMode, word: &str, query: &str) -> Option<Self> {
         let w = word.to_lowercase();
         let q = query.to_lowercase();
@@ -551,15 +561,54 @@ pub struct DictHit {
     pub froms: Vec<(String, String)>,
 }
 
-/// 一份词库的状态（给设置窗显示「读到了几条 / 为什么没读到」用）。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CommentBlock {
-    pub name: String,
-    pub show: bool,
-    /// 加载失败/为空的原因，直接显示在名字后面。
-    pub error: String,
-    /// 读到的词条数。
-    pub entries: usize,
+fn load_schema(sc: &crate::config::SchemaConfig) -> (SchemaTable, Option<String>) {
+    let path = crate::config::resolve_path(&sc.spelling_path);
+    match fs::read_to_string(&path) {
+        Ok(text) => {
+            let table = parse_wubi(&text);
+            let err = (table.entries == 0)
+                .then(|| format!("{}：码表为空（{}）", sc.column_name, path.display()));
+            (table, err)
+        }
+        Err(e) => (
+            SchemaTable::default(),
+            Some(format!("{}：{e}（{}）", sc.column_name, path.display())),
+        ),
+    }
+}
+
+fn load_pinyin_file(path: &str) -> (HashMap<char, Vec<String>>, Option<String>) {
+    let path = crate::config::resolve_path(path);
+    match fs::read_to_string(&path) {
+        Ok(text) => (parse_pinyin(&text), None),
+        Err(e) => (
+            HashMap::new(),
+            Some(format!("拼音码表：{e}（{}）", path.display())),
+        ),
+    }
+}
+
+fn load_comment(cc: &crate::config::CommentConfig) -> (CommentTable, Option<String>) {
+    let path = crate::config::resolve_path(&cc.path);
+    let mut table = CommentTable {
+        name: cc.name.clone(),
+        show: cc.show,
+        ..CommentTable::default()
+    };
+    let err = match fs::read_to_string(&path) {
+        Ok(text) => {
+            parse_dict_yaml(&text, &mut table);
+            if table.error.is_empty() && table.entries.is_empty() {
+                table.error = format!("词库为空（{}）", path.display());
+            }
+            (!table.error.is_empty()).then(|| format!("{}：{}", cc.name, table.error))
+        }
+        Err(e) => {
+            table.error = format!("读取失败：{e}（{}）", path.display());
+            Some(format!("{}：{e}（{}）", cc.name, path.display()))
+        }
+    };
+    (table, err)
 }
 
 fn common_chars() -> Vec<char> {
@@ -569,35 +618,39 @@ fn common_chars() -> Vec<char> {
 }
 
 fn parse_wubi(text: &str) -> SchemaTable {
+    let est = text.bytes().filter(|b| *b == b'\n').count() / 2;
     let mut table = SchemaTable::default();
+    table.by_code.reserve(est);
+    table.by_char.reserve(est);
     for line in text.lines() {
         let line = line.trim_end_matches('\r');
         if line.trim().is_empty() || line.starts_with('#') {
             continue;
         }
-        let fields: Vec<&str> = line.split('\t').collect();
         // 两种格式都收：
         //   标准码表 4 列——汉字 / 字根 / 编码 / U+XXXX；
         //   拆字库   3 列——汉字 / 字根 / 编码（形如 `rqyy→r`），没有 Unicode 列。
         // 3 列文件只按第一列汉字建索引，不参与编码反查（它的编码列不是纯码）。
-        if fields.len() < 3 {
-            continue;
-        }
-        let Some(character) = fields[0].trim().chars().next() else {
+        let mut cols = line.split('\t');
+        let (Some(f0), Some(f1), Some(f2)) = (cols.next(), cols.next(), cols.next()) else {
             continue;
         };
-        let code = fields[2].trim().to_ascii_lowercase();
+        let Some(character) = f0.trim().chars().next() else {
+            continue;
+        };
+        let code = f2.trim().to_ascii_lowercase();
         if code.is_empty() {
             continue;
         }
+        let col4 = cols.next();
         let entry = EntryData {
             character,
-            roots: fields[1].to_string(),
+            roots: f1.to_string(),
             code,
             // 缺 Unicode 列就留空，显示时用字本身的码位兜底（见 build_row）。
-            unicode: fields.get(3).map(|s| s.trim().to_string()).unwrap_or_default(),
+            unicode: col4.map(|s| s.trim().to_string()).unwrap_or_default(),
         };
-        if fields.len() >= 4 {
+        if col4.is_some() {
             table
                 .by_code
                 .entry(entry.code.clone())
@@ -799,7 +852,8 @@ fn parse_dict_yaml(text: &str, table: &mut CommentTable) {
 }
 
 fn parse_pinyin(text: &str) -> HashMap<char, Vec<String>> {
-    let mut map = HashMap::new();
+    let est = text.bytes().filter(|b| *b == b'\n').count() / 2;
+    let mut map = HashMap::with_capacity(est);
     for line in text.lines() {
         let line = line.trim_end_matches('\r');
         if line.trim().is_empty() || line.starts_with('#') {
