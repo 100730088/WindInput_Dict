@@ -1,12 +1,12 @@
 # WindInput_Dict 配置（程序目录）。带反斜杠的路径用单引号原样保存，改完重启生效。
 # 路径可写绝对路径，也可写相对程序目录的路径（开头 \ 可省），如 \data\pinyin_map.txt。
-# 每套码表占一个 [表]，表名随意；想多一列就复制一段改个表名，填好五个键。
+# 每套码表占一个 [表]，表名随意；想多一列就复制一段改个表名，填好六个键。
 # view_rows_min / view_rows_max 是行数区间（结果少时收到 min、多时到 max）。
 # ui_font 界面字体：msyh 雅黑 / deng 等线 / simsun 宋体 / fangsong 仿宋 / simhei 黑体 / simkai 楷体 / segoe；
 #   也可以直接写字体文件路径（绝对路径，或相对程序目录，如 \data\华文宋体.ttf），
 #   机器上没有华文宋体（Office 附带）时，宋体会退成仿宋，这时换成自备的宋体文件即可。
 #   「界面设置」里字体下拉选「自定义」，下面那行可直接挑文件，不用手改这里。
-# [hanzi] / [pinyin] 两段：width 列宽（30~400），show 是否显示这一列；
+# [hanzi] / [pinyin] 两段：width 列宽（30~2000），size 字号（10~28），show 是否显示这一列；
 # [pinyin] 里另有 path 拼音码表路径。
 view_rows_min = 1
 view_rows_max = 3
@@ -16,13 +16,13 @@ ui_font = 'msyh'
 # 字根模式实测行高（自动校准，勿手改）
 row_height = 48
 
-# 汉字列：width 列宽（30~400），show 是否显示这一列。
+# 汉字列：width 列宽（30~2000），size 字号（10~28），show 是否显示这一列。
 [hanzi]
 width = 60
 size = 18
 show = true
 
-# 拼音列：path 拼音码表，width 列宽（30~400），show 是否显示这一列。
+# 拼音列：path 拼音码表，width 列宽（30~2000），size 字号（10~28），show 是否显示这一列。
 [pinyin]
 path = '\data\pinyin_map.txt'
 width = 80

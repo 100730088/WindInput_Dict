@@ -27,7 +27,7 @@ static PROP_NAME: &[u16] = &[
 ];
 
 #[link(name = "user32")]
-extern "system" {
+unsafe extern "system" {
     fn FindWindowW(class_name: *const u16, window_name: *const u16) -> isize;
     fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
     fn SetWindowLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;

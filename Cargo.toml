@@ -1,7 +1,7 @@
 [package]
 name = "windinput-dict"
 version = "1.4.3"
-edition = "2021"
+edition = "2024"
 description = "五笔编码 / 汉字 / 拼音 / Unicode 反查工具（egui 版）"
 
 [[bin]]

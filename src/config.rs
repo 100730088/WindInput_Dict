@@ -11,7 +11,7 @@ pub const VIEW_ROWS_DEFAULT: i32 = 3;
 pub const VIEW_ROWS_MIN: i32 = 1;
 pub const VIEW_ROWS_MAX: i32 = 10;
 
-/// 汉字列宽：默认 56，范围与界面上的步进框一致（30~400）。
+/// 汉字列宽：默认 56，范围与界面上的步进框一致（30~2000）。
 /// 拼音列宽同范围（默认 80），所以下限/上限共用一组常量。
 pub const HANZI_WIDTH_DEFAULT: i32 = 56;
 pub const PINYIN_WIDTH_DEFAULT: i32 = 80;
@@ -86,8 +86,8 @@ pub fn resolve_path(raw: &str) -> PathBuf {
 /// 一套码表的配置：表头列名、列宽、拆字码表、字根字体。
 ///
 /// 在 config.toml 里每套码表占一个一级表（如 `[wubi86]`），表名随意起，
-/// 只要表里出现下面五个键之一，程序就把它当成一列。**段可以自己加**：
-/// 复制一段改成 `[wubi07]`（表名换成别的也行）填上五个键，重启就多一列。
+/// 只要表里出现下面五个键之一，程序就把它当成一列（`show` 只管显隐，不参与判定）。
+/// **段可以自己加**：复制一段改成 `[wubi07]`（表名换成别的也行）填好六个键，重启就多一列。
 #[derive(Clone, Debug, PartialEq)]
 pub struct SchemaConfig {
     /// config.toml 里的表名（`[wubi86]` 里的 `wubi86`），保存时原样写回。
@@ -574,13 +574,13 @@ impl Config {
         let mut text = String::from(
             "# WindInput_Dict 配置（程序目录）。带反斜杠的路径用单引号原样保存，改完重启生效。\n\
              # 路径可写绝对路径，也可写相对程序目录的路径（开头 \\ 可省），如 \\data\\pinyin_map.txt。\n\
-             # 每套码表占一个 [表]，表名随意；想多一列就复制一段改个表名，填好五个键。\n\
+             # 每套码表占一个 [表]，表名随意；想多一列就复制一段改个表名，填好六个键。\n\
              # view_rows_min / view_rows_max 是行数区间（结果少时收到 min、多时到 max）。\n\
              # ui_font 界面字体：msyh 雅黑 / deng 等线 / simsun 宋体 / fangsong 仿宋 / simhei 黑体 / simkai 楷体 / segoe；\n\
              #   也可以直接写字体文件路径（绝对路径，或相对程序目录，如 \\data\\华文宋体.ttf），\n\
              #   机器上没有华文宋体（Office 附带）时，宋体会退成仿宋，这时换成自备的宋体文件即可。\n\
              #   「界面设置」里字体下拉选「自定义」，下面那行可直接挑文件，不用手改这里。\n\
-             # [hanzi] / [pinyin] 两段：width 列宽（30~400），show 是否显示这一列；\n\
+             # [hanzi] / [pinyin] 两段：width 列宽（30~2000），size 字号（10~28），show 是否显示这一列；\n\
              # [pinyin] 里另有 path 拼音码表路径。\n",
         );
         // 行数区间：只有设过才写（没设就是「跟随默认行数」，读回来仍是 None，能原样往返）。
@@ -611,13 +611,13 @@ impl Config {
         }
 
         // 汉字列 / 拼音列各自一段：这两个不是码表，只是列宽与显示开关。
-        text.push_str("\n# 汉字列：width 列宽（30~400），show 是否显示这一列。\n[hanzi]\n");
+        text.push_str("\n# 汉字列：width 列宽（30~2000），size 字号（10~28），show 是否显示这一列。\n[hanzi]\n");
         text.push_str(&format!("width = {}\n", self.hanzi_width));
         text.push_str(&format!("size = {}\n", fmt_num(self.hanzi_size)));
         text.push_str("show = ");
         text.push_str(if self.hanzi_show { "true" } else { "false" });
         text.push('\n');
-        text.push_str("\n# 拼音列：path 拼音码表，width 列宽（30~400），show 是否显示这一列。\n[pinyin]\n");
+        text.push_str("\n# 拼音列：path 拼音码表，width 列宽（30~2000），size 字号（10~28），show 是否显示这一列。\n[pinyin]\n");
         text.push_str("path = ");
         push_quoted(&mut text, &self.pinyin_path);
         text.push('\n');
