@@ -702,6 +702,7 @@ fn main() -> eframe::Result<()> {
                 .recv()
                 .unwrap_or_else(|_| fonts::prepare(&cfg, &ui_font));
             fonts::install_prepared(&cc.egui_ctx, prepared);
+            fonts::install_fallback_provider(&cc.egui_ctx);
             if wid_time {
                 eprintln!("[TIME] 首帧字体安装(含等待) = {:?}", t_fonts.elapsed());
             }
@@ -1752,10 +1753,11 @@ impl App {
 
         let has_clear = !self.query.is_empty();
         let right = rect.right() - if has_clear { 22.0 } else { 8.0 };
-        // 输入区给满胶囊内高（上下各让 1px 描边），再让 TextEdit 自己垂直居中。
+        // 输入区给满胶囊内高（上下各让 1px 描边），再让 TextEdit 自己垂直居中；
+        // 左边离图标按钮的悬停背景留 3px。
         let edit = egui::Rect::from_min_max(
-            pos2(rect.left() + 24.0, rect.top() + 1.0),
-            pos2(right.max(rect.left() + 30.0), rect.bottom() - 1.0),
+            pos2(icon_rect.right() + 3.0, rect.top() + 1.0),
+            pos2(right.max(icon_rect.right() + 6.0), rect.bottom() - 1.0),
         );
 
         let mut changed = false;

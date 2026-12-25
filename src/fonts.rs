@@ -2,8 +2,8 @@
 //!
 //! 界面正文、汉字、拼音统一用一套系统字体（默认「微软雅黑」`C:\Windows\Fonts\msyh.ttc`，
 //! 它是 TTC，取第 0 号字面即雅黑常规）。这里把它插到 `Proportional` 与 `Monospace`
-//! 两个族的首位，后面仍排着 egui 自带的字体和 `system_fonts` 的按需回退，
-//! 所以缺的字（生僻字、emoji、符号）照样能显示。
+//! 两个族的首位；CJK 扩展区（U+20000 以上）与 emoji 由 [`LazyFallbackFonts`]
+//! 在真正遇到该字符时才按需映射，启动时不碰那几十 MB 的扩展字体。
 //!
 //! 用哪一套可以由「界面设置」里的字体下拉框换（`UI_FONTS`），换完重新 `install` 一次即可。
 //! 下拉框里没有满意的，可以把 `ui_font` 直接写成字体文件路径（绝对路径，或相对程序目录），
@@ -11,11 +11,19 @@
 //!
 //! 另外补一样系统里绝对没有的东西：码表自带的字根字体，它把字根画在私用区
 //! （U+E000 段），系统字体不会覆盖这些码位。
+//!
+//! 所有字体文件都用 `memmap2::Mmap` 只读映射（不整份读进堆）：字形表由系统按需换页，
+//! 工作集里只计入实际读到的字形页，余下几十 MB 的字体文件不占内存。
 
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
 
+use eframe::egui::epaint::text::{
+    FallbackRequest, FontInsert, FontPriority, FontProvider, InsertFontFamily,
+};
 use eframe::egui::{Context, FontData, FontDefinitions, FontFamily};
+use skrifa::MetadataProvider as _;
 
 use crate::config::{self, Config};
 
@@ -87,11 +95,38 @@ pub fn check(spec: &str) -> Option<String> {
         return None;
     }
     let path = config::resolve_path(spec);
-    if std::fs::read(&path).is_ok() {
+    if std::fs::File::open(&path).is_ok() {
         None
     } else {
         Some(format!("读不到字体：{}", path.display()))
     }
+}
+
+/// 进程内字体映射缓存：同一路径只映射一次，复用同一个 `Arc<FontData>`。
+///
+/// 设置窗反复「应用 / 保存并重载」会重新 `prepare()`，若每次都新建 mmap，
+/// `ctx.set_fonts` 比较 `FontDefinitions` 时 `Arc::ptr_eq` 不成立，就会逐字节扫整份
+/// 字体（如 18.8 MB 的 msyh.ttc）并重建字形图集。复用同一 `Arc` 后直接短路。
+/// Windows 上已映射文件无法被覆盖，所以缓存整个进程生命周期有效。
+static MAPPED: OnceLock<Mutex<HashMap<(PathBuf, u32), Arc<FontData>>>> = OnceLock::new();
+
+/// 只读映射字体文件（带缓存），交给 egui 的 `FontData::from_blob`。
+///
+/// 映射后不拷贝文件内容，只有光栅化真正访问到的字形页才会被换入并计入工作集；
+/// TTC 的字面序号由 `index` 指定。
+fn map_font(path: impl AsRef<std::path::Path>, index: u32) -> Option<Arc<FontData>> {
+    let path = path.as_ref();
+    let cache = MAPPED.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(font) = guard.get(&(path.to_path_buf(), index)) {
+        return Some(Arc::clone(font));
+    }
+    let file = std::fs::File::open(path).ok()?;
+    // SAFETY: 只读映射；映射期间不修改字体文件，Windows 也禁止截断已映射的文件。
+    let mapped = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+    let font = Arc::new(FontData::from_blob(Arc::new(mapped), index));
+    guard.insert((path.to_path_buf(), index), Arc::clone(&font));
+    Some(font)
 }
 
 fn family_key(name: &str) -> String {
@@ -107,44 +142,119 @@ pub fn roots_family(name: &str) -> FontFamily {
     }
 }
 
-/// 从 Windows 字体目录里找第一个存在的文件（也接受绝对路径，方便指定自定义字体）。
-fn system_font(names: &[&str]) -> Option<Vec<u8>> {
-    // 绝对路径直接用。
+/// 从 Windows 字体目录里找第一个存在的文件路径（也接受绝对路径，方便指定自定义字体）。
+fn system_font_path(names: &[&str]) -> Option<PathBuf> {
     for name in names {
         let p = std::path::Path::new(name);
-        if p.is_absolute() {
-            if let Ok(bytes) = std::fs::read(p) {
-                return Some(bytes);
-            }
+        if p.is_absolute() && p.is_file() {
+            return Some(p.to_path_buf());
         }
     }
-    let mut dirs = vec![std::path::PathBuf::from(r"C:\Windows\Fonts")];
+    let mut dirs = vec![PathBuf::from(r"C:\Windows\Fonts")];
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         dirs.push(std::path::Path::new(&local).join(r"Microsoft\Windows\Fonts"));
     }
     for dir in dirs {
         for name in names {
             let path = dir.join(name);
-            if let Ok(bytes) = std::fs::read(&path) {
-                return Some(bytes);
+            if path.is_file() {
+                return Some(path);
             }
         }
     }
     None
 }
 
-/// 把 `ui_font` 的取值解析成「字体键 + 字体字节」。
+/// 找到候选字体文件并映射。
+fn system_font(names: &[&str]) -> Option<Arc<FontData>> {
+    map_font(system_font_path(names)?, 0)
+}
+
+/// 生僻字 / emoji 的按需回退字体提供者。
+///
+/// egui 只在已装字体都缺某个字符时才问到这里，此时按 `cmap` 挑出真正覆盖该字的
+/// 那一份字体映射（由 `map_font` 缓存）；启动阶段完全不打开 `simsunb.ttf`（21 MB）等大文件。
+pub struct LazyFallbackFonts {
+    candidates: OnceLock<Vec<(&'static str, &'static str, PathBuf)>>,
+}
+
+impl Default for LazyFallbackFonts {
+    fn default() -> Self {
+        Self {
+            candidates: OnceLock::new(),
+        }
+    }
+}
+
+impl LazyFallbackFonts {
+    fn candidates(&self) -> &[(&'static str, &'static str, PathBuf)] {
+        self.candidates.get_or_init(|| {
+            // (文件名, 字体键, 实际路径)；按优先级排列。
+            const LIST: &[(&str, &str)] = &[
+                ("simsunb.ttf", "ui:ext:simsunb.ttf"),
+                ("SimSun-ExtB.ttf", "ui:ext:SimSun-ExtB.ttf"),
+                ("SimsunExtG.ttf", "ui:ext:SimsunExtG.ttf"),
+                ("SimSun-ExtG.ttf", "ui:ext:SimSun-ExtG.ttf"),
+                ("seguiemj.ttf", "ui:emoji:seguiemj.ttf"),
+                ("seguisym.ttf", "ui:sym:seguisym.ttf"),
+            ];
+            LIST.iter()
+                .filter_map(|&(file, key)| {
+                    system_font_path(&[file]).map(|path| (file, key, path))
+                })
+                .collect()
+        })
+    }
+
+}
+
+impl FontProvider for LazyFallbackFonts {
+    fn font_for(&self, request: &FallbackRequest<'_>) -> Option<FontInsert> {
+        let ch = request.cluster.chars().next()?;
+        let cp = ch as u32;
+        // 基本汉字/拉丁/常用标点由界面字体覆盖；只为 CJK 扩展区与 emoji/符号区兜底。
+        if cp < 0x20000 && !(0x1F000..=0x1FAFF).contains(&cp) && !(0x2600..=0x27BF).contains(&cp) {
+            return None;
+        }
+        for &(_file, key, ref path) in self.candidates() {
+            let Some(font) = map_font(path, 0) else {
+                continue;
+            };
+            let Ok(face) = skrifa::FontRef::from_index(font.bytes(), 0) else {
+                continue;
+            };
+            if face.charmap().map(ch).is_none() {
+                continue;
+            }
+            return Some(FontInsert {
+                name: key.to_owned(),
+                data: (*font).clone(),
+                families: vec![InsertFontFamily {
+                    family: (*request.family).clone(),
+                    priority: FontPriority::Lowest,
+                }],
+            });
+        }
+        None
+    }
+}
+
+/// 安装按需回退字体提供者（只在启动时调一次；不会随 `set_fonts` 丢失）。
+pub fn install_fallback_provider(ctx: &Context) {
+    ctx.add_font_provider(Arc::new(LazyFallbackFonts::default()));
+}
+
+/// 把 `ui_font` 的取值解析成「字体键 + 映射好的字体」。
 ///
 /// 预设 key 走候选文件名表；认不出的值当字体文件路径读（绝对路径，或相对程序目录，
 /// 跟 config 里别的路径一个规矩）；空串 = 默认字体。读不到就是 `None`，交给调用方回退。
-fn resolve_ui_font(spec: &str) -> (String, Option<Vec<u8>>) {
+fn resolve_ui_font(spec: &str) -> (String, Option<Arc<FontData>>) {
     let pick = spec.trim();
     match preset(pick) {
         Some(f) => (format!("ui:{}", f.key), system_font(f.files)),
-        None if !pick.is_empty() => (
-            "ui:custom".to_owned(),
-            std::fs::read(config::resolve_path(pick)).ok(),
-        ),
+        None if !pick.is_empty() => {
+            ("ui:custom".to_owned(), map_font(&config::resolve_path(pick), 0))
+        }
         None => (
             format!("ui:{}", DEFAULT_KEY),
             system_font(entry(DEFAULT_KEY).files),
@@ -162,10 +272,10 @@ pub fn prepare(cfg: &Config, ui_font: &str) -> FontDefinitions {
     fd.families.entry(FontFamily::Monospace).or_default();
 
     // 界面字体：先按选中的找，找不到退回默认那套，别让中文整片变豆腐块。
-    let (font_key, bytes) = resolve_ui_font(ui_font);
-    let bytes = bytes.or_else(|| system_font(entry(DEFAULT_KEY).files));
-    if let Some(bytes) = bytes {
-        fd.font_data.insert(font_key.clone(), Arc::new(FontData::from_owned(bytes)));
+    let (font_key, ui_data) = resolve_ui_font(ui_font);
+    let font = ui_data.or_else(|| system_font(entry(DEFAULT_KEY).files));
+    if let Some(font) = font {
+        fd.font_data.insert(font_key.clone(), font);
         for fam in [FontFamily::Proportional, FontFamily::Monospace] {
             if let Some(list) = fd.families.get_mut(&fam) {
                 list.insert(0, font_key.clone());
@@ -173,36 +283,10 @@ pub fn prepare(cfg: &Config, ui_font: &str) -> FontDefinitions {
         }
     }
 
-    // 生僻字兜底：CJK 扩展区（U+20000 以上）的字，微软雅黑 / 宋体 / 黑体这些
-    // **一个都不含**，只有「宋体-扩展」系列有。两个文件覆盖的区**完全不重叠**，
-    // 必须都挂，少一个就有一大批字变成方块：
-    //
-    // - `simsunb.ttf`  宋体-扩展    21MB，ExtB/C/D/E/F 共 6 万字形（U+255D0 𥗐 在这里）
-    // - `SimsunExtG.ttf` 宋体-扩展G 3.5MB，ExtG/H 共 9 千字形
-    //
-    // 都挂在两族字体链的**最末尾**：常用字仍走界面字体，碰到扩展区才轮到它们。
-    //
-    // 注意别把 `simsunb.ttf` 挪到前面当界面字体用（有人看名字以为是「宋体的加强版」）：
-    // 它 6 万个字形全在 U+20000 以上，基本区 499 个常用字覆盖 **0** 个，放前面整屏豆腐块。
-    let mut ext_keys: Vec<String> = Vec::new();
-    for ext in ["simsunb.ttf", "SimSun-ExtB.ttf", "SimsunExtG.ttf", "SimSun-ExtG.ttf"] {
-        let Some(bytes) = system_font(&[ext]) else {
-            continue;
-        };
-        let key = format!("ui:ext:{ext}");
-        if fd.font_data.contains_key(&key) {
-            continue;
-        }
-        fd.font_data.insert(key.clone(), Arc::new(FontData::from_owned(bytes)));
-        for fam in [FontFamily::Proportional, FontFamily::Monospace] {
-            if let Some(list) = fd.families.get_mut(&fam) {
-                if !list.contains(&key) {
-                    list.push(key.clone());
-                }
-            }
-        }
-        ext_keys.push(key);
-    }
+    // 生僻字（CJK 扩展区 U+20000 以上）与 emoji 不在这里预挂：
+    // 交给 LazyFallbackFonts 在真正遇到该字符时才按 cmap 映射对应的字体。
+    // 注意别把 `simsunb.ttf` 当界面字体用：它 6 万个字形全在 U+20000 以上，
+    // 基本区 499 个常用字覆盖 0 个，放前面整屏豆腐块。
 
     let mut seen = BTreeSet::new();
     for sc in &cfg.schemas {
@@ -210,18 +294,15 @@ pub fn prepare(cfg: &Config, ui_font: &str) -> FontDefinitions {
         if fam.is_empty() || !seen.insert(fam.to_owned()) {
             continue;
         }
-        let Ok(bytes) = std::fs::read(&sc.font_path) else {
+        let Some(font) = map_font(&sc.font_path, 0) else {
             continue;
         };
         let key = family_key(fam);
-        fd.font_data.insert(key.clone(), Arc::new(FontData::from_owned(bytes)));
+        fd.font_data.insert(key.clone(), font);
         // 字根字体只有私用区字形，兜底接界面字体，普通字不会变豆腐块。
-        // 勾了「字根字体回退」（`[roots] fallback = true`）就接上与汉字列**同一条**链：
-        // 界面字体后面再挂扩展区那两套，扩展 A/B 区的字根字也能显示。
-        let mut chain = vec![key.clone(), font_key.clone()];
-        if cfg.roots_fallback {
-            chain.extend(ext_keys.iter().cloned());
-        }
+        // 勾了「字根字体回退」（`[roots] fallback = true`）就接上与汉字列**同一条**链；
+        // 扩展区缺字由 LazyFallbackFonts 按需补上。
+        let chain = vec![key.clone(), font_key.clone()];
         fd.families
             .insert(FontFamily::Name(Arc::from(key.as_str())), chain);
     }
@@ -290,17 +371,19 @@ mod tests {
     }
 
     #[test]
-    fn custom_path_reads_whole_file() {
+    fn custom_path_maps_whole_file() {
         // 楷体是裸 Windows 也带的，拿它当「自备宋体」的替身。
         let p = r"C:\Windows\Fonts\simkai.ttf";
         if !std::path::Path::new(p).exists() {
             return;
         }
-        let (key, bytes) = resolve_ui_font(p);
+        let (key, font) = resolve_ui_font(p);
         assert_eq!(key, "ui:custom");
-        let bytes = bytes.expect("自定义路径应当读到字体数据");
+        let font = font.expect("自定义路径应当映射到字体数据");
         let size = std::fs::metadata(p).expect("stat").len() as usize;
-        assert_eq!(bytes.len(), size, "读到的字节数应等于文件大小");
+        let bytes = font.bytes();
+        assert_eq!(bytes.len(), size, "映射长度应等于文件大小");
+        assert_eq!(&bytes[0..4], b"\x00\x01\x00\x00", "应映射到 TTF 头");
     }
 
     #[test]
@@ -312,5 +395,46 @@ mod tests {
         // 预设 key 走候选表，键名带 `ui:` 前缀的仍是预设本身。
         let (key, _) = resolve_ui_font("simhei");
         assert_eq!(key, "ui:simhei");
+    }
+
+    #[test]
+    fn lazy_fallback_maps_only_for_ext_and_emoji() {
+        let provider = LazyFallbackFonts::default();
+        let ask = |c: char| {
+            provider.font_for(&FallbackRequest {
+                cluster: &c.to_string(),
+                family: &FontFamily::Proportional,
+            })
+        };
+        // 基本区汉字不触发扩展字体映射。
+        assert!(ask('工').is_none());
+        // CJK 扩展 B 的 𥗐（U+255D0）命中 simsunb.ttf。
+        let ext = ask('\u{255D0}').expect("扩展区字应命中 simsunb");
+        assert_eq!(ext.name, "ui:ext:simsunb.ttf");
+        assert!(skrifa::FontRef::from_index(ext.data.bytes(), 0)
+            .unwrap()
+            .charmap()
+            .map('\u{255D0}')
+            .is_some());
+        // emoji 命中 seguiemj.ttf（有该文件时）。
+        if system_font_path(&["seguiemj.ttf"]).is_some() {
+            let emoji = ask('😀').expect("emoji 应命中 seguiemj");
+            assert_eq!(emoji.name, "ui:emoji:seguiemj.ttf");
+        }
+    }
+
+    #[test]
+    fn prepare_reuses_mapped_fonts() {
+        let cfg = Config::default();
+        let a = prepare(&cfg, "msyh");
+        let b = prepare(&cfg, "msyh");
+        assert_eq!(a, b, "相同配置应得到相等的 FontDefinitions");
+        assert!(!a.font_data.is_empty());
+        for (key, font) in &a.font_data {
+            assert!(
+                Arc::ptr_eq(font, &b.font_data[key]),
+                "{key} 应复用同一个 Arc，让 set_fonts 的 Arc::ptr_eq 短路"
+            );
+        }
     }
 }

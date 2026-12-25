@@ -9,13 +9,18 @@ name = "WindInput_Dict"
 path = "src/main.rs"
 
 [dependencies]
+# 字体文件只读 mmap：不整份拷进堆，实际读到的字形页才计入工作集。
+memmap2 = "0.9"
+# 按需回退字体时查 cmap 覆盖（与 epaint 共用同一版本，无额外依赖）。
+skrifa = "0.49"
+
 # eframe 关掉默认特性（默认那套带 wgpu + 内置字体 + wayland/x11，Windows 上白背几 MB）：
-#   glow         OpenGL 后端，比 wgpu 小得多；
-#   system_fonts 系统字体发现，中文与生僻字走系统字体回退，不必手写枚举 msyh.ttc；
-#   clipboard    右键「复制这一行」要用。
+#   glow      OpenGL 后端，比 wgpu 小得多；
+#   clipboard 右键「复制这一行」要用。
+# 不开 system_fonts：它会在启动时用 fontique 枚举并映射全部系统字体（本机 566 个 / 572 MB）；
+# 扩展区与 emoji 改由 fonts::LazyFallbackFonts 在真正遇到字符时才按需映射。
 eframe = { version = "0.38", default-features = false, features = [
     "glow",
-    "system_fonts",
     "clipboard",
 ] }
 

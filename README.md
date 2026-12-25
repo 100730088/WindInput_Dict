@@ -2,7 +2,7 @@
 
 一个用于 **五笔反查** 的小工具：输入五笔编码、汉字、拼音或 Unicode 码位，同屏并列列出汉字、拼音，以及多套五笔方案（默认 86 / 98 / 新世纪）的编码与拆字字根。
 
-纯 Rust（edition 2024）+ [egui](https://crates.io/crates/egui) 0.38（[eframe](https://crates.io/crates/eframe)，glow/OpenGL 后端），无边框透明窗与全部控件自绘，单个 exe 约 **3.8 MB**，无运行库依赖。
+纯 Rust（edition 2024）+ [egui](https://crates.io/crates/egui) 0.38（[eframe](https://crates.io/crates/eframe)，glow/OpenGL 后端），无边框透明窗与全部控件自绘，单个 exe 约 **3.6 MB**，无运行库依赖；常驻工作集约 **90 MB**（字根模式）/ **96 MB**（注释模式）。
 
 ![主窗口](docs/主窗口.png)
 
@@ -252,18 +252,32 @@ cargo build --release
 
 产物：`target/release/WindInput_Dict.exe`，拷到任意目录，旁边放 `config.toml` 与 `data\` 即可运行。
 
-体积优化已在 `Cargo.toml` 中做好（约 4.5 MB → 3.8 MB）：
+体积优化已在 `Cargo.toml` 中做好（约 4.5 MB → 3.6 MB）：
 
-- `eframe` 关闭默认特性，只留 `glow` + `system_fonts` + `clipboard`——默认那套会带 wgpu、内置字体和 wayland/x11，Windows 上白背好几 MB
+- `eframe` 关闭默认特性，只留 `glow` + `clipboard`——默认那套会带 wgpu、内置字体和 wayland/x11；也不开 `system_fonts`（它会在启动时枚举并映射全部系统字体），扩展区与 emoji 改由 `src/fonts.rs` 的 `LazyFallbackFonts` 按需映射
 - `rfd` 同样关默认特性（xdg/wayland 只在 Linux 生效）
 - `opt-level = "z"`（改 `"s"` 反而大 390 KB）+ `lto` + `codegen-units = 1` + `strip` + `panic = "abort"`
 
 再往后只剩两条路：UPX 压缩（可到 1.3 MB，代价是杀软启发式误报）与 nightly 的 `-Zbuild-std` + `panic_immediate_abort`（约再省 200 KB）。框架本身的大头是 egui 0.38 的 `vello_cpu`（CPU 光栅器）、`harfrust`（文本整形）、`skrifa`/`read-fonts`（字体解析），这三个是 epaint 的硬依赖，没有 feature 能关。
 
+### 内存优化
+
+字体与数据都不再整份拷进堆，实测（Windows 10，启动 5 秒稳态）：
+
+| 版本 | 字根模式 WS / 私有 | 注释模式 WS / 私有 |
+| --- | --- | --- |
+| 旧版（字体整文件读入 + 分散 `String` 索引） | 205.5 / 175.8 MB | 243.5 / 221.2 MB |
+| 当前 | 90.5 / 59.9 MB | 95.6 / 66.4 MB |
+
+- **字体只读 mmap**：`src/fonts.rs` 用 `memmap2::Mmap` 映射界面字体与字根字体，只有实际访问到的字形页才计入工作集；`skrifa` 查 `cmap` 配合 `LazyFallbackFonts`，CJK 扩展区与 emoji 字体在真正遇到字符时才映射。同一 `(路径, 字体序号)` 在进程内缓存同一个 `Arc<FontData>`，设置窗反复「应用 / 保存并重载」不会逐字节扫 18.8 MB 的 `msyh.ttc` 或重建字形图集
+- **字符串池 + 扁平索引**：`src/engine.rs` 的 `StringArena` 把短字符串 NUL 分隔压进连续缓冲，`FlatIndex<V>` 按 key 字典序排好偏移、值统一摊平；精确查找二分、前缀查找 `partition_point`。`SchemaTable.by_code` 的键直接复用 `EntryData.code` 的池偏移；拼音表与拼音反查索引同样扁平化，消除原先 6.5 万个编码键、1.8 万个拼音字符各自的两层堆分配
+- **词库小写串去重**：`words_lower` / `codes_lower` 与原文相同时复用原偏移，含大写的词条才另存一份小写串
+- 其余约 90 MB WS / 58 MB 私有是 egui + glow/OpenGL + Windows 运行时的固定底盘（其中 Intel OpenGL 驱动的文件映射约 14.8 MB）；三套码表加拼音表常驻约 1 MB，注释词库约 6~7 MB
+
 ## 测试
 
 ```bash
-cargo test        # 59 项
+cargo test        # 61 项
 ```
 
 覆盖配置解析 / 回落 / 钳制、路径解析、码表与 Rime 词库解析、拼音归一、模糊匹配与排序、界面字体选择、启动参数解析、弹窗定位与布局。
@@ -294,8 +308,8 @@ WindInput_Dict/
 └─ src/
    ├─ main.rs                  # 窗口、标题栏、列表、设置/帮助窗口、交互
    ├─ config.rs                # config.toml 解析/生成、路径解析
-   ├─ engine.rs                # 码表加载、拼音索引、查询
-   ├─ fonts.rs                 # 系统字体与字根字体注册
+   ├─ engine.rs                # 码表/拼音/词库加载、字符串池与扁平索引、查询
+   ├─ fonts.rs                 # 字体只读 mmap、缓存与按需回退注册
    ├─ win_edge.rs              # 去掉无边框窗顶部那 1px 非客户区
    ├─ icon_data.rs             # 📚 图标：解码内嵌 PNG 供窗口图标用
    └─ book.png                 # 📚 图标源图（256×256，约 15KB）
@@ -319,6 +333,6 @@ CI 用 msys2 装 `windres` + `gcc`，产物为 `WindInput_Dict_v1.4.3.zip`（根
 - 只在 Windows 上验证（自绘无边框窗 + winit/OpenGL）
 - 字根模式单次查询最多返回 500 行
 - 注释模式单次最多取 200 条结果，每屏最多 8 行；同一条最多显示 6 份词库释义，单块释义最多 12 行 / 240 像素，超出截断
-- 码表与拼音表全量读入内存，启动耗时随码表体积增长（当前三套码表合计约 2.7 MB；注释词库在后台线程加载）
+- 码表与拼音表在启动时全量解析进字符串池与扁平索引，启动耗时随码表体积增长（当前三套码表合计约 2.7 MB，解析后常驻约 1 MB；注释词库在后台线程加载，约 6~7 MB）
 - 列表不支持拖选复制，复制请用右键
 - 「帮助」窗口里按 `Esc` 只关自身；程序退出请用标题栏 `✕` 或在主窗口按 `Esc`

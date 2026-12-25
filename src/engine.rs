@@ -2,52 +2,198 @@ use crate::config::Config;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// 扁平字符串池：把短字符串 NUL 分隔塞进一块 `Vec<u8>`，记录里只存 `u32` 偏移。
+///
+/// 原本每条码表/词条要 3~5 个 `String`（各自一次堆分配），索引再克隆一遍键；
+/// 现在一整张表只占一块连续缓冲，查询时按偏移取 `&str`，不再有逐条堆分配。
+struct StringArena {
+    buf: Vec<u8>,
+}
+
+impl Default for StringArena {
+    fn default() -> Self {
+        // 偏移 0 固定是空串，这样缺省偏移（0）就能安全表示「无值」。
+        Self { buf: vec![0] }
+    }
+}
+
+impl StringArena {
+    fn push(&mut self, s: &str) -> u32 {
+        debug_assert!(!s.as_bytes().contains(&0), "字符串池以 NUL 分隔");
+        let off = self.buf.len() as u32;
+        self.buf.extend_from_slice(s.as_bytes());
+        self.buf.push(0);
+        off
+    }
+
+    fn get(&self, off: u32) -> &str {
+        let rest = &self.buf[off as usize..];
+        let end = rest.iter().position(|&b| b == 0).expect("字符串池以 NUL 结尾");
+        // SAFETY: push 只接受合法 &str，每条以 NUL 结尾，故 [off..off+end] 必是合法 UTF-8。
+        unsafe { std::str::from_utf8_unchecked(&rest[..end]) }
+    }
+}
+
+/// 排序扁平索引：key 字符串存进 `StringArena`，值统一摊平在 `vals` 里。
+///
+/// 加载后不再修改，故按 key 字典序排好：精确查找二分，前缀查找 `partition_point`
+/// 加 `starts_with`。相比 `HashMap<String, Vec<V>>`，既省掉每键的 `String` 堆分配，
+/// 也省掉每键一个 `Vec<V>` 的堆分配；前缀查询还不用再扫全表排序。
+#[derive(Default)]
+struct FlatIndex<V: Copy> {
+    /// (key 在 arena 中的偏移, vals 起点, 个数)，按 arena 内字符串字典序排好
+    keys: Vec<(u32, u32, u32)>,
+    vals: Vec<V>,
+}
+
+impl<V: Copy> FlatIndex<V> {
+    fn build(arena: &StringArena, mut items: Vec<(u32, V)>) -> Self {
+        // 稳定排序：同一 key 内的值保留插入顺序（码表常用度顺序、拼音多音字顺序）。
+        items.sort_by(|a, b| arena.get(a.0).cmp(arena.get(b.0)));
+        let mut keys = Vec::new();
+        let mut vals = Vec::with_capacity(items.len());
+        let mut i = 0;
+        while i < items.len() {
+            let key = items[i].0;
+            let start = vals.len() as u32;
+            while i < items.len() && items[i].0 == key {
+                vals.push(items[i].1);
+                i += 1;
+            }
+            keys.push((key, start, (vals.len() as u32) - start));
+        }
+        Self { keys, vals }
+    }
+
+    fn get(&self, arena: &StringArena, key: &str) -> Option<&[V]> {
+        let i = self
+            .keys
+            .binary_search_by(|&(off, _, _)| arena.get(off).cmp(key))
+            .ok()?;
+        let (_, start, len) = self.keys[i];
+        Some(&self.vals[start as usize..][..len as usize])
+    }
+
+    fn prefix<'a>(
+        &'a self,
+        arena: &'a StringArena,
+        key: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a [V])> + 'a {
+        let start = self
+            .keys
+            .partition_point(|&(off, _, _)| arena.get(off) < key);
+        self.keys[start..]
+            .iter()
+            .take_while(move |&&(off, _, _)| arena.get(off).starts_with(key))
+            .map(move |&(off, s, n)| (arena.get(off), &self.vals[s as usize..][..n as usize]))
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+}
+
+/// 拼音表：`char` 键和读音字符串都压进同一池，读音偏移按字存扁平索引。
+#[derive(Default)]
+struct PinyinTable {
+    arena: StringArena,
+    by_char: FlatIndex<u32>,
+}
+
+impl PinyinTable {
+    fn get(&self, ch: char) -> Option<&[u32]> {
+        let mut buf = [0u8; 4];
+        self.by_char.get(&self.arena, ch.encode_utf8(&mut buf))
+    }
+
+    fn contains_key(&self, ch: char) -> bool {
+        self.get(ch).is_some()
+    }
+
+    fn len(&self) -> usize {
+        self.by_char.keys.len()
+    }
+
+    fn chars(&self) -> impl Iterator<Item = (char, &[u32])> {
+        self.by_char.keys.iter().map(move |&(off, start, len)| {
+            (
+                self.arena.get(off).chars().next().expect("拼音表键必为单字符"),
+                &self.by_char.vals[start as usize..][..len as usize],
+            )
+        })
+    }
+}
+
+/// 拼音反查索引：无声调音节 → 汉字列表，同样走 arena + 扁平索引。
+#[derive(Default)]
+struct PinyinIndex {
+    arena: StringArena,
+    by_syllable: FlatIndex<char>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct EntryData {
     character: char,
-    roots: String,
-    code: String,
-    unicode: String,
+    roots: u32,
+    code: u32,
+    unicode: u32,
 }
 
 #[derive(Default)]
 struct SchemaTable {
-    entries: usize,
-    by_code: HashMap<String, Vec<EntryData>>,
-    by_char: HashMap<char, Vec<EntryData>>,
+    arena: StringArena,
+    entries: Vec<EntryData>,
+    /// 键复用 `entries[].code` 的 arena 偏移，不重复存一份编码字符串。
+    by_code: FlatIndex<u32>,
+    by_char: HashMap<char, Vec<u32>>,
 }
 
-/// 一份注释词库（Rime `.dict.yaml`）：词条表 + 三个索引。
+/// 一份注释词库（Rime `.dict.yaml`）：词条表。
 ///
 /// 头部 `columns:` 声明的列序决定读哪几列（见 `parse_columns`）：`comment` 必填，
-/// `text`（字/词）与 `code`（编码）至少填一个。索引两样都建：
-/// 查「苹果」走 text、查「pingguo」走 code，命中同一条。
+/// `text`（字/词）与 `code`（编码）至少填一个。查询走 `words_lower` / `codes_lower`
+/// 的全表扫描（top-k 剪枝），不再额外建 `exact` / `lower` / `by_code` / `dups`
+/// 四份从未被读到的索引。
 #[derive(Default)]
 struct CommentTable {
     /// 显示用的词库名（`[comment_xx]` 里的 `name`）。
     name: String,
     /// 这一份是否参与查询（`show = false` 的照样加载，只是不查也不算高度）。
     show: bool,
-    /// 词条：(显示名, 释义)。按文件顺序，同键取第一份。
-    entries: Vec<(String, String)>,
-    /// 与 `entries` 一一对应的编码（text 列优先作显示名时，码仍保留一份）。
-    codes: Vec<String>,
-    /// 与 `entries` 一一对应的小写词条名。查询时避免对每条词库重复分配小写串。
-    /// 用 Unicode `to_lowercase()`（同 `HitRank::of`），不是 `to_ascii_lowercase()`。
-    words_lower: Vec<String>,
-    /// 与 `codes` 一一对应的小写编码，理由同上。
-    codes_lower: Vec<String>,
-    /// 原样键 → entries 下标（text 列）。
-    exact: HashMap<String, usize>,
-    /// 小写键 → entries 下标（`apple` 也能查到 `Apple`）。
-    lower: HashMap<String, usize>,
-    /// 编码（小写）→ entries 下标。
-    by_code: HashMap<String, usize>,
-    /// 同词多条：词 → 该词在 entries 里的全部下标（同库里的重复词条，释义可能不同）。
-    /// 只在有重复时才建，避免给十几万条词的词典白占一倍内存。
-    dups: HashMap<String, Vec<usize>>,
+    /// 所有短字符串都在这里，下面 `items` 用偏移引用。
+    arena: StringArena,
+    /// 词条：`display` / `comment` / `code` / `words_lower` / `codes_lower` 的池偏移。
+    items: Vec<CommentItem>,
     /// 加载失败/为空的说明，显示在释义区。
     error: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CommentItem {
+    display: u32,
+    comment: u32,
+    code: u32,
+    words_lower: u32,
+    codes_lower: u32,
+}
+
+impl CommentTable {
+    fn display(&self, i: usize) -> &str {
+        self.arena.get(self.items[i].display)
+    }
+    fn text(&self, i: usize) -> &str {
+        self.arena.get(self.items[i].comment)
+    }
+    fn code(&self, i: usize) -> &str {
+        self.arena.get(self.items[i].code)
+    }
+    fn words_lower(&self, i: usize) -> &str {
+        self.arena.get(self.items[i].words_lower)
+    }
+    fn codes_lower(&self, i: usize) -> &str {
+        self.arena.get(self.items[i].codes_lower)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,8 +214,8 @@ pub struct Engine {
     comments: Vec<CommentTable>,
     /// 注释词库是否已读入（启动时先不读，见 `load_comments`）。
     comments_loaded: bool,
-    pinyin: HashMap<char, Vec<String>>,
-    pinyin_index: HashMap<String, Vec<char>>,
+    pinyin: PinyinTable,
+    pinyin_index: PinyinIndex,
     pub errors: Vec<String>,
     fonts: Vec<String>,
 }
@@ -114,27 +260,42 @@ impl Engine {
             (tables, pinyin, errors, comments)
         });
 
-        let mut all_chars = HashSet::with_capacity(pinyin.len());
+        let mut schema_chars = HashSet::with_capacity(pinyin.len());
         for table in &tables {
-            all_chars.extend(table.by_char.keys().copied());
+            schema_chars.extend(table.by_char.keys().copied());
         }
-        let mut pinyin_index: HashMap<String, Vec<char>> = HashMap::with_capacity(pinyin.len());
-        for ch in all_chars {
-            if let Some(pys) = pinyin.get(&ch) {
-                for py in pys {
-                    let plain = plain_pinyin(py);
-                    if plain.is_empty() {
-                        // 滤空说明这个读音全是「认不出的字母」（如未收录的带调拉丁字母）。
-                        // 绝不能把它当空键塞进索引，否则前缀匹配会命中全部拼音。
-                        continue;
-                    }
-                    let list = pinyin_index.entry(plain).or_default();
-                    if !list.contains(&ch) {
-                        list.push(ch);
-                    }
+        // 先把「无声调音节 → 汉字」去重收齐，再一次性压进 arena 建扁平索引。
+        let mut seen: HashMap<String, Vec<char>> = HashMap::new();
+        for (ch, offs) in pinyin.chars() {
+            if !schema_chars.contains(&ch) {
+                continue;
+            }
+            for &off in offs {
+                let plain = plain_pinyin(pinyin.arena.get(off));
+                if plain.is_empty() {
+                    // 滤空说明这个读音全是「认不出的字母」（如未收录的带调拉丁字母）。
+                    // 绝不能把它当空键塞进索引，否则前缀匹配会命中全部拼音。
+                    continue;
+                }
+                let list = seen.entry(plain).or_default();
+                if !list.contains(&ch) {
+                    list.push(ch);
                 }
             }
         }
+        let mut index_arena = StringArena::default();
+        let mut index_items: Vec<(u32, char)> = Vec::with_capacity(seen.len());
+        for (plain, chars) in &seen {
+            let off = index_arena.push(plain);
+            for &ch in chars {
+                index_items.push((off, ch));
+            }
+        }
+        let mut pinyin_index = PinyinIndex {
+            arena: index_arena,
+            by_syllable: FlatIndex::default(),
+        };
+        pinyin_index.by_syllable = FlatIndex::build(&pinyin_index.arena, index_items);
 
         let mut engine = Self {
             tables,
@@ -219,24 +380,21 @@ impl Engine {
             let code = q.to_ascii_lowercase();
             let mut exact = false;
             for table in &self.tables {
-                if let Some(list) = table.by_code.get(&code) {
+                if let Some(list) = table.by_code.get(&table.arena, &code) {
                     exact = true;
-                    for e in list {
-                        candidates.push((e.character, 0));
+                    for &i in list {
+                        candidates.push((table.entries[i as usize].character, 0));
                     }
                 }
             }
             if !exact {
                 for table in &self.tables {
-                    let mut keys: Vec<&String> = table
-                        .by_code
-                        .keys()
-                        .filter(|key| key.starts_with(&code))
-                        .collect();
-                    keys.sort_by(|a, b| (a.len(), a.as_str()).cmp(&(b.len(), b.as_str())));
-                    for key in keys {
-                        for e in &table.by_code[key] {
-                            candidates.push((e.character, 1));
+                    let mut keys: Vec<(&str, &[u32])> =
+                        table.by_code.prefix(&table.arena, &code).collect();
+                    keys.sort_by(|a, b| (a.0.len(), a.0).cmp(&(b.0.len(), b.0)));
+                    for (_, list) in keys {
+                        for &i in list {
+                            candidates.push((table.entries[i as usize].character, 1));
                         }
                         if candidates.len() >= limit * 4 {
                             break;
@@ -257,7 +415,7 @@ impl Engine {
             if hanzi_only {
                 for ch in chars {
                     let known = self.tables.iter().any(|t| t.by_char.contains_key(&ch))
-                        || self.pinyin.contains_key(&ch);
+                        || self.pinyin.contains_key(ch);
                     // 码表里没有的字也单独占一行（至少给出 U+ 码位），
                     // 绝不能落进拼音反查，否则会倒出所有拼音首字母相同的字。
                     candidates.push((ch, if known { 0 } else { 4 }));
@@ -267,20 +425,24 @@ impl Engine {
                 // 过滤后为空串意味着输入里没有任何拼音字母（纯符号等），
                 // 空串会被 starts_with("") 命中全部拼音，必须提前返回。
                 if !plain.is_empty() {
-                    if let Some(chars) = self.pinyin_index.get(&plain) {
-                        for ch in chars {
-                            candidates.push((*ch, 2));
+                    if let Some(chars) = self
+                        .pinyin_index
+                        .by_syllable
+                        .get(&self.pinyin_index.arena, &plain)
+                    {
+                        for &ch in chars {
+                            candidates.push((ch, 2));
                         }
                     } else {
-                        let mut keys: Vec<&String> = self
+                        let mut keys: Vec<(&str, &[char])> = self
                             .pinyin_index
-                            .keys()
-                            .filter(|k| k.starts_with(&plain))
+                            .by_syllable
+                            .prefix(&self.pinyin_index.arena, &plain)
                             .collect();
-                        keys.sort_by(|a, b| (a.len(), a.as_str()).cmp(&(b.len(), b.as_str())));
-                        for key in keys {
-                            for ch in &self.pinyin_index[key] {
-                                candidates.push((*ch, 3));
+                        keys.sort_by(|a, b| (a.0.len(), a.0).cmp(&(b.0.len(), b.0)));
+                        for (_, chars) in keys {
+                            for &ch in chars {
+                                candidates.push((ch, 3));
                             }
                             if candidates.len() >= limit * 4 {
                                 break;
@@ -321,11 +483,23 @@ impl Engine {
 
         for (i, table) in self.tables.iter().enumerate() {
             if let Some(list) = table.by_char.get(&ch) {
-                codes[i] = list.iter().map(|e| e.code.clone()).collect::<Vec<_>>().join(" / ");
-                roots[i] = list.iter().map(|e| e.roots.clone()).collect::<Vec<_>>().join(" / ");
+                codes[i] = list
+                    .iter()
+                    .map(|&j| table.arena.get(table.entries[j as usize].code))
+                    .collect::<Vec<_>>()
+                    .join(" / ");
+                roots[i] = list
+                    .iter()
+                    .map(|&j| table.arena.get(table.entries[j as usize].roots))
+                    .collect::<Vec<_>>()
+                    .join(" / ");
                 // 拆字库没有 Unicode 列，此时保留按字码位生成的 `U+XXXX`。
-                if let Some(e) = list.first().filter(|e| !e.unicode.trim().is_empty()) {
-                    unicode = e.unicode.clone();
+                if let Some(entry) = list
+                    .first()
+                    .map(|&j| table.entries[j as usize])
+                    .filter(|e| !table.arena.get(e.unicode).trim().is_empty())
+                {
+                    unicode = table.arena.get(entry.unicode).to_owned();
                 }
             }
         }
@@ -345,8 +519,13 @@ impl Engine {
             // 多音字全部列出，保持码表里的常用度顺序。
             pinyin: self
                 .pinyin
-                .get(&ch)
-                .map(|p| p.join("、"))
+                .get(ch)
+                .map(|offs| {
+                    offs.iter()
+                        .map(|&off| self.pinyin.arena.get(off))
+                        .collect::<Vec<_>>()
+                        .join("、")
+                })
                 .unwrap_or_default(),
             unicode,
             codes,
@@ -381,11 +560,12 @@ impl Engine {
             if !t.show || !t.error.is_empty() {
                 continue;
             }
-            for i in 0..t.entries.len() {
-                let mut best = HitRank::matches_lower(mode, &t.words_lower[i], &ql);
+            for i in 0..t.items.len() {
+                let mut best = HitRank::matches_lower(mode, t.words_lower(i), &ql);
                 // 词条名不匹配时，再看编码（`pingguo` → 「苹果」）。
                 if best.is_none() {
-                    if let Some(code) = t.codes_lower.get(i).filter(|c| !c.is_empty()) {
+                    let code = t.codes_lower(i);
+                    if !code.is_empty() {
                         best = HitRank::matches_lower(mode, code, &ql).map(|r| match r {
                             // 编码命中比词条名命中低一档，避免抢在词条前面。
                             HitRank::Exact => HitRank::Prefix,
@@ -416,7 +596,7 @@ impl Engine {
             // 只会让 cutoff 偏大、多扫几条，归并阶段仍按原逻辑截断，结果不变。
             let mut seen: HashSet<&str> = HashSet::new();
             for &(rank, ti, i) in &cands {
-                let wl = self.comments[ti].words_lower[i].as_str();
+                let wl = self.comments[ti].words_lower(i);
                 if seen.contains(wl) {
                     continue;
                 }
@@ -425,7 +605,7 @@ impl Engine {
                     heap.push((rank, ti, i));
                 } else if (rank, ti, i) < *heap.peek().unwrap() {
                     let old = heap.pop().unwrap();
-                    seen.remove(self.comments[old.1].words_lower[old.2].as_str());
+                    seen.remove(self.comments[old.1].words_lower(old.2));
                     seen.insert(wl);
                     heap.push((rank, ti, i));
                 }
@@ -448,9 +628,9 @@ impl Engine {
                 break;
             }
             let t = &self.comments[ti];
-            let word = t.entries[i].0.clone();
-            let text = t.entries[i].1.clone();
-            let code = t.codes.get(i).cloned().unwrap_or_default();
+            let word = t.display(i).to_owned();
+            let text = t.text(i).to_owned();
+            let code = t.code(i).to_owned();
             // 同一个词已有一条就并进去；否则新开一行。
             if let Some(p) = out.iter().position(|h| h.word.eq_ignore_ascii_case(&word)) {
                 // 同一份词库、同一段释义只留一份（Aggies / aggies 这种重复）。
@@ -566,7 +746,9 @@ fn load_schema(sc: &crate::config::SchemaConfig) -> (SchemaTable, Option<String>
     match fs::read_to_string(&path) {
         Ok(text) => {
             let table = parse_wubi(&text);
-            let err = (table.entries == 0)
+            let err = table
+                .entries
+                .is_empty()
                 .then(|| format!("{}：码表为空（{}）", sc.column_name, path.display()));
             (table, err)
         }
@@ -577,12 +759,12 @@ fn load_schema(sc: &crate::config::SchemaConfig) -> (SchemaTable, Option<String>
     }
 }
 
-fn load_pinyin_file(path: &str) -> (HashMap<char, Vec<String>>, Option<String>) {
+fn load_pinyin_file(path: &str) -> (PinyinTable, Option<String>) {
     let path = crate::config::resolve_path(path);
     match fs::read_to_string(&path) {
         Ok(text) => (parse_pinyin(&text), None),
         Err(e) => (
-            HashMap::new(),
+            PinyinTable::default(),
             Some(format!("拼音码表：{e}（{}）", path.display())),
         ),
     }
@@ -598,7 +780,7 @@ fn load_comment(cc: &crate::config::CommentConfig) -> (CommentTable, Option<Stri
     let err = match fs::read_to_string(&path) {
         Ok(text) => {
             parse_dict_yaml(&text, &mut table);
-            if table.error.is_empty() && table.entries.is_empty() {
+            if table.error.is_empty() && table.items.is_empty() {
                 table.error = format!("词库为空（{}）", path.display());
             }
             (!table.error.is_empty()).then(|| format!("{}：{}", cc.name, table.error))
@@ -620,8 +802,10 @@ fn common_chars() -> Vec<char> {
 fn parse_wubi(text: &str) -> SchemaTable {
     let est = text.bytes().filter(|b| *b == b'\n').count() / 2;
     let mut table = SchemaTable::default();
-    table.by_code.reserve(est);
+    table.arena.buf.reserve(text.len());
+    table.entries.reserve(est);
     table.by_char.reserve(est);
+    let mut by_code_items: Vec<(u32, u32)> = Vec::with_capacity(est / 2);
     for line in text.lines() {
         let line = line.trim_end_matches('\r');
         if line.trim().is_empty() || line.starts_with('#') {
@@ -645,21 +829,20 @@ fn parse_wubi(text: &str) -> SchemaTable {
         let col4 = cols.next();
         let entry = EntryData {
             character,
-            roots: f1.to_string(),
-            code,
+            roots: table.arena.push(f1),
+            code: table.arena.push(&code),
             // 缺 Unicode 列就留空，显示时用字本身的码位兜底（见 build_row）。
-            unicode: col4.map(|s| s.trim().to_string()).unwrap_or_default(),
+            unicode: col4.map(|s| table.arena.push(s.trim())).unwrap_or_default(),
         };
+        let idx = table.entries.len() as u32;
+        table.entries.push(entry);
         if col4.is_some() {
-            table
-                .by_code
-                .entry(entry.code.clone())
-                .or_default()
-                .push(entry.clone());
+            // code 的字节已经压进 arena（EntryData.code），键直接复用它的偏移。
+            by_code_items.push((entry.code, idx));
         }
-        table.by_char.entry(character).or_default().push(entry);
-        table.entries += 1;
+        table.by_char.entry(character).or_default().push(idx);
     }
+    table.by_code = FlatIndex::build(&table.arena, by_code_items);
     table
 }
 
@@ -730,9 +913,10 @@ fn push_cols(cols: &mut Vec<String>, raw: &str) {
 /// 正文每行按 `columns` 声明的顺序用制表符分隔。
 ///
 /// 取两列：**text**（字/词，原样、区分大小写）与 **code**（编码，统一小写），
-/// 索引两边都建——查「苹果」和查「pingguo」都该命中同一条。释义取 **comment** 列。
+/// 两边都预存小写串——查「苹果」和查「pingguo」都该命中同一条。释义取 **comment** 列。
 /// text 没写但 code 有的词条，就拿 code 当词条显示（反过来同理）。
 fn parse_dict_yaml(text: &str, table: &mut CommentTable) {
+    table.arena.buf.reserve(text.len());
     // 先把头部与正文切开：`---` 与 `...` 之间是头部。
     let mut header = String::new();
     let mut body: Vec<&str> = Vec::new();
@@ -814,7 +998,6 @@ fn parse_dict_yaml(text: &str, table: &mut CommentTable) {
             i.and_then(|i| fields.get(i))
                 .map(|s| s.trim())
                 .unwrap_or("")
-                .to_owned()
         };
         let word = get(text_col);
         let code = get(code_col);
@@ -823,37 +1006,40 @@ fn parse_dict_yaml(text: &str, table: &mut CommentTable) {
             continue;
         }
         // 显示用的词条名：优先 text，没有就退回 code。
-        let display = if word.is_empty() { code.clone() } else { word.clone() };
+        let display = if word.is_empty() { code } else { word };
         let comment = get(Some(comment_col));
-
-        // 释义之外还留一份编码，复制行文本时能一起带出来。
-        let idx = table.entries.len();
-        table.entries.push((display.clone(), comment));
-        table.codes.push(code.clone());
-        // 预存小写：查询时按条做 to_lowercase 曾是主要瓶颈（8.7 万条 × 每次查询）。
-        table.words_lower.push(display.to_lowercase());
-        table.codes_lower.push(code.to_lowercase());
-        // 同键取第一条：词库按权重从高到低排，第一条就是最该显示的。
-        if table.exact.contains_key(&display) {
-            // 这个词在库里不止一条：记进 dups，查询时把它所有释义都收进来分块显示。
-            table
-                .dups
-                .entry(display.clone())
-                .or_insert_with(|| vec![table.exact[&display]])
-                .push(idx);
-        }
-        table.exact.entry(display.clone()).or_insert(idx);
-        table.lower.entry(display.to_ascii_lowercase()).or_insert(idx);
-        // 编码也建索引：用「pingguo」也能查到「苹果」。
-        if !code.is_empty() {
-            table.by_code.entry(code.to_ascii_lowercase()).or_insert(idx);
-        }
+        // 预存小写：查询时按条做 to_lowercase 曾是主要瓶颈（3.6 万条 × 每次查询）。
+        // 绝大多数词条与编码本来就是小写，直接复用原串偏移，不再往池里塞第二份。
+        let display_off = table.arena.push(display);
+        let code_off = table.arena.push(code);
+        let wl = display.to_lowercase();
+        let cl = code.to_lowercase();
+        let words_lower = if wl == display {
+            display_off
+        } else {
+            table.arena.push(&wl)
+        };
+        let codes_lower = if cl == code {
+            code_off
+        } else {
+            table.arena.push(&cl)
+        };
+        table.items.push(CommentItem {
+            display: display_off,
+            comment: table.arena.push(comment),
+            code: code_off,
+            words_lower,
+            codes_lower,
+        });
     }
 }
 
-fn parse_pinyin(text: &str) -> HashMap<char, Vec<String>> {
+fn parse_pinyin(text: &str) -> PinyinTable {
     let est = text.bytes().filter(|b| *b == b'\n').count() / 2;
-    let mut map = HashMap::with_capacity(est);
+    let mut table = PinyinTable::default();
+    table.arena.buf.reserve(text.len() / 2);
+    let mut items: Vec<(u32, u32)> = Vec::with_capacity(est);
+    let mut buf = [0u8; 4];
     for line in text.lines() {
         let line = line.trim_end_matches('\r');
         if line.trim().is_empty() || line.starts_with('#') {
@@ -870,16 +1056,16 @@ fn parse_pinyin(text: &str) -> HashMap<char, Vec<String>> {
         let Some(ch) = char::from_u32(cp) else {
             continue;
         };
-        let list: Vec<String> = pinyins
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if !list.is_empty() {
-            map.insert(ch, list);
+        let key = table.arena.push(ch.encode_utf8(&mut buf));
+        for py in pinyins.split(',') {
+            let py = py.trim();
+            if !py.is_empty() {
+                items.push((key, table.arena.push(py)));
+            }
         }
     }
-    map
+    table.by_char = FlatIndex::build(&table.arena, items);
+    table
 }
 
 /// 去掉声调符号，便于用 "zhong" 查到 "zhōng"。
@@ -924,10 +1110,11 @@ mod tests {
             let mut cands: Vec<(HitRank, usize, usize)> = Vec::new();
             for (ti, t) in eng.comments.iter().enumerate() {
                 if !t.show || !t.error.is_empty() { continue; }
-                for (i, (word, _)) in t.entries.iter().enumerate() {
-                    let mut best = HitRank::matches(mode, word, q);
+                for i in 0..t.items.len() {
+                    let mut best = HitRank::matches(mode, t.display(i), q);
                     if best.is_none() {
-                        if let Some(code) = t.codes.get(i).filter(|c| !c.is_empty()) {
+                        let code = t.code(i);
+                        if !code.is_empty() {
                             best = HitRank::matches(mode, code, q).map(|r| match r {
                                 HitRank::Exact => HitRank::Prefix,
                                 other => other,
@@ -942,9 +1129,9 @@ mod tests {
             for (_, ti, i) in cands {
                 if out.len() >= limit { break; }
                 let t = &eng.comments[ti];
-                let word = t.entries[i].0.clone();
-                let text = t.entries[i].1.clone();
-                let code = t.codes.get(i).cloned().unwrap_or_default();
+                let word = t.display(i).to_owned();
+                let text = t.text(i).to_owned();
+                let code = t.code(i).to_owned();
                 if let Some(p) = out.iter().position(|h| h.word.eq_ignore_ascii_case(&word)) {
                     let dup = out[p].froms.iter().any(|(f, tx)| *f == t.name && *tx == text);
                     if !dup { out[p].froms.push((t.name.clone(), text)); }
@@ -1007,9 +1194,11 @@ mod tests {
     #[test]
     fn parses_wubi() {
         let table = parse_wubi("# 注释\n工\t字根\taaaa\tU+5DE5\n");
-        assert_eq!(table.entries, 1);
-        assert_eq!(table.by_code["aaaa"][0].character, '工');
-        assert_eq!(table.by_char[&'工'][0].code, "aaaa");
+        assert_eq!(table.entries.len(), 1);
+        let idx = table.by_code.get(&table.arena, "aaaa").unwrap()[0] as usize;
+        assert_eq!(table.entries[idx].character, '工');
+        let ci = table.by_char[&'工'][0] as usize;
+        assert_eq!(table.arena.get(table.entries[ci].code), "aaaa");
     }
 
     #[test]
@@ -1017,10 +1206,11 @@ mod tests {
         // 拆字库只有三列（汉字 / 字根 / `编码→简码`），没有 Unicode：
         // 只按第一列汉字建索引，不参与编码反查。
         let table = parse_wubi("的\t白勹丶\t rqyy→r\n了\t了乛亅\tbnh→b\n");
-        assert_eq!(table.entries, 2);
+        assert_eq!(table.entries.len(), 2);
         assert!(table.by_code.is_empty(), "3 列文件不应建编码索引");
-        assert_eq!(table.by_char[&'的'][0].code, "rqyy→r");
-        assert_eq!(table.by_char[&'的'][0].unicode, "", "缺 Unicode 列时应留空");
+        let ci = table.by_char[&'的'][0] as usize;
+        assert_eq!(table.arena.get(table.entries[ci].code), "rqyy→r");
+        assert_eq!(table.arena.get(table.entries[ci].unicode), "", "缺 Unicode 列时应留空");
     }
 
     #[test]
@@ -1150,15 +1340,19 @@ mod tests {
                     的\tde\t10\t助词\n";
         let mut table = CommentTable::default();
         parse_dict_yaml(yaml, &mut table);
-        assert_eq!(table.entries.len(), 4, "头部那些行不该被当成词条");
+        assert_eq!(table.items.len(), 4, "头部那些行不该被当成词条");
         assert!(table.error.is_empty(), "{}", table.error);
-        assert_eq!(table.exact["Apple"], 0);
-        assert_eq!(table.entries[0].1, "n.苹果");
-        assert_eq!(table.entries[2].1, "", "释义为空也要收词条");
-        // 小写索引：apple 也能查到 Apple 那一条。
-        assert_eq!(table.lower["apple"], 0);
-        // 编码索引：pingguo 那套同理，这里用 apple。
-        assert_eq!(table.by_code["apple"], 0);
+        assert_eq!(table.display(0), "Apple");
+        assert_eq!(table.text(0), "n.苹果");
+        assert_eq!(table.text(2), "", "释义为空也要收词条");
+        // 预存小写：apple 也能查到 Apple 那一条。
+        assert_eq!(table.words_lower(0), "apple");
+        assert_eq!(table.codes_lower(0), "apple");
+        // 已是小写的串直接复用原偏移，含大写的才另存一份。
+        assert_ne!(table.items[0].words_lower, table.items[0].display, "Apple 需另存小写");
+        assert_eq!(table.items[0].codes_lower, table.items[0].code, "apple 应复用原偏移");
+        assert_eq!(table.items[1].words_lower, table.items[1].display, "app 应复用原偏移");
+        assert_eq!(table.items[1].codes_lower, table.items[1].code, "app 应复用原偏移");
     }
 
     #[test]
@@ -1169,9 +1363,9 @@ mod tests {
         let mut table = CommentTable::default();
         parse_dict_yaml(yaml, &mut table);
         assert!(table.error.is_empty(), "{}", table.error);
-        assert_eq!(table.entries[0].0, "Apple", "text 列才是词条名");
-        assert_eq!(table.entries[0].1, "苹果的英文", "comment 列才是释义");
-        assert_eq!(table.codes[0], "apple");
+        assert_eq!(table.display(0), "Apple", "text 列才是词条名");
+        assert_eq!(table.text(0), "苹果的英文", "comment 列才是释义");
+        assert_eq!(table.code(0), "apple");
     }
 
     #[test]
@@ -1180,7 +1374,7 @@ mod tests {
         let yaml = "---\ncolumns: [text, code, weight]\n...\nApple\tapple\t700\n";
         let mut table = CommentTable::default();
         parse_dict_yaml(yaml, &mut table);
-        assert!(table.entries.is_empty());
+        assert!(table.items.is_empty());
         assert!(table.error.contains("comment"), "错误信息应点名 comment：{}", table.error);
     }
 
@@ -1191,15 +1385,15 @@ mod tests {
         let mut t1 = CommentTable::default();
         parse_dict_yaml(only_text, &mut t1);
         assert!(t1.error.is_empty(), "{}", t1.error);
-        assert_eq!(t1.entries[0], ("苹果".to_string(), "n.apple".to_string()));
-        assert!(t1.by_code.is_empty());
+        assert_eq!((t1.display(0), t1.text(0)), ("苹果", "n.apple"));
+        assert_eq!(t1.code(0), "");
 
         let only_code = "---\ncolumns: [code, comment]\n...\npingguo\t苹果\n";
         let mut t2 = CommentTable::default();
         parse_dict_yaml(only_code, &mut t2);
         assert!(t2.error.is_empty(), "{}", t2.error);
-        assert_eq!(t2.entries[0], ("pingguo".to_string(), "苹果".to_string()));
-        assert_eq!(t2.by_code["pingguo"], 0);
+        assert_eq!((t2.display(0), t2.text(0)), ("pingguo", "苹果"));
+        assert_eq!(t2.codes_lower(0), "pingguo");
 
         // text / code 两个都没有：不合法。
         let neither = "---\ncolumns: [weight, comment]\n...\n700\tx\n";
@@ -1328,10 +1522,13 @@ mod tests {
         let mut table = CommentTable::default();
         parse_dict_yaml(yaml, &mut table);
         assert!(table.error.is_empty(), "{}", table.error);
-        assert_eq!(table.entries.len(), 2);
-        assert_eq!(table.entries[0].0, "嗄");
-        assert_eq!(table.entries[0].1, "á｜部首口·13画｜1.叹词", "第二列是 comment");
-        assert!(table.codes.iter().all(|c| c.is_empty()), "没有 code 列就不该有编码");
+        assert_eq!(table.items.len(), 2);
+        assert_eq!(table.display(0), "嗄");
+        assert_eq!(table.text(0), "á｜部首口·13画｜1.叹词", "第二列是 comment");
+        assert!(
+            (0..table.items.len()).all(|i| table.code(i).is_empty()),
+            "没有 code 列就不该有编码"
+        );
     }
 
     #[test]
@@ -1341,7 +1538,7 @@ mod tests {
         let mut table = CommentTable::default();
         parse_dict_yaml(yaml, &mut table);
         assert!(table.error.is_empty(), "{}", table.error);
-        assert_eq!(table.entries[0].1, "n.苹果");
+        assert_eq!(table.text(0), "n.苹果");
     }
 
     #[test]
